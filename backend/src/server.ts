@@ -4,14 +4,13 @@ dotenv.config();
 import logger from "./utils/safeLogger";
 import { captureException, initMonitoring } from "./utils/monitoring";
 
-const isProduction = process.env.NODE_ENV === "production";
 const weakJwtSecrets = new Set([
   "your-placeholder-secret-key",
   "your-super-secret-jwt-key-change-this-in-production",
   "dev-jwt-secret-not-for-production",
 ]);
 
-import { validateEnv } from "./config/env";
+import { isProduction, validateEnv } from "./config/env";
 import { disconnectPrisma } from "./config/prisma";
 import { errorHandler } from "./middleware/errorHandler";
 
@@ -52,7 +51,7 @@ if (isProduction && !(process.env.FRONTEND_URL || process.env.CLIENT_URL || proc
 
 import express from "express";
 import http from "http";
-import socketIo from "socket.io";
+import { Server as SocketIOServer } from "socket.io";
 import cors from "cors";
 import morgan from "morgan";
 import helmet from "helmet";
@@ -239,7 +238,7 @@ const cspConnectSources = [
   ),
 ];
 
-const io = socketIo(server, {
+const io = new SocketIOServer(server, {
   cors: socketCorsOptions,
   maxHttpBufferSize: 20_000,
   transports: ["websocket", "polling"],
@@ -367,12 +366,12 @@ checkDatabase()
       return;
     }
     const message = `PostgreSQL connection unavailable: ${status.message}`;
-    if (process.env.NODE_ENV === "production") fatalConfigError(message);
+    if (isProduction) fatalConfigError(message);
     logger.warn(message);
   })
   .catch((err) => {
     captureException(err, { area: "postgres" });
-    if (process.env.NODE_ENV === "production") fatalConfigError("PostgreSQL connection failed.");
+    if (isProduction) fatalConfigError("PostgreSQL connection failed.");
     logger.error("PostgreSQL connection error", err);
   });
 

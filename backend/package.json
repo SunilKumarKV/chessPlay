@@ -2,14 +2,14 @@
   "name": "backend",
   "version": "1.4.0-beta",
   "description": "Real-time multiplayer chess game backend",
-  "main": "dist/src/server.js",
+  "main": "dist/server.js",
   "scripts": {
-    "start": "node dist/src/server.js",
+    "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
     "build": "prisma generate --schema=prisma/schema.prisma && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "tsc --noEmit -p tsconfig.json",
-    "test": "pnpm run typecheck && pnpm exec tsx --test tests/authCore.test.js",
+    "test": "node --import tsx --test tests/authCore.test.js",
     "prisma:generate": "prisma generate --schema=prisma/schema.prisma",
     "prisma:migrate": "prisma migrate deploy --schema=prisma/schema.prisma",
     "prisma:migrate:dev": "prisma migrate dev --schema=prisma/schema.prisma",
@@ -18,8 +18,8 @@
     "import:puzzles": "tsx src/scripts/importLichessPuzzles.ts",
     "seed:puzzles:sample": "tsx src/scripts/seedSamplePuzzles.ts",
     "puzzles:stats": "tsx src/scripts/puzzleStats.ts",
-    "test": "find . \\( -path ./node_modules -o -path ./dist \\) -prune -o -name '*.js' -exec node -c {} \\;",
-    "make-admin": "tsx src/scripts/make-admin.ts"
+    "make-admin": "tsx src/scripts/make-admin.ts",
+    "test:compiled": "node --test tests/compiledServer.test.js"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.8.0",
@@ -38,7 +38,8 @@
     "nodemailer": "^8.0.7",
     "pg": "^8.20.0",
     "socket.io": "^4.7.4",
-    "validator": "^13.15.35"
+    "validator": "^13.15.35",
+    "resend": "^6.12.4"
   },
   "devDependencies": {
     "@types/bcryptjs": "^3.0.0",
@@ -53,7 +54,6 @@
     "prisma": "^7.8.0",
     "supertest": "^7.2.2",
     "tsx": "^4.22.0",
-    "resend": "^6.12.4",
     "typescript": "^6.0.3",
     "vitest": "^4.1.8"
   },
