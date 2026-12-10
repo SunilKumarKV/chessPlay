@@ -6,12 +6,12 @@ import Payment from "../models/Payment";
 import Subscription from "../models/Subscription";
 import Coupon from "../models/Coupon";
 import User from "../models/User";
-import WebhookEvent from "../models/WebhookEvent";
 import { PLANS, normalizePlan, planConfig } from "../config/plans";
 import razorpay from "../services/razorpayService";
 import { queueEmailEvent } from "../services/emailEventService";
 import { validateBody } from "../middleware/validate";
 import logger from "../utils/safeLogger";
+import { BillingError, changeSubscription, confirmRazorpayPayment, rejectLowerTier } from "../repositories/billingRepository";
 
 const router = express.Router();
 
@@ -54,7 +54,7 @@ async function couponDiscount(code, plan) {
   if (!normalized) return { code: "", discountPercent: 0, discountAmount: 0 };
   const coupon = await Coupon.findOne({ code: normalized, active: true });
   if (!coupon) return { code: normalized, discountPercent: 0, discountAmount: 0, invalid: true };
-  if (coupon.expiresAt && coupon.expiresAt.getTime() < Date.now()) return { code: normalized, discountPercent: 0, discountAmount: 0, invalid: true };
+  if (coupon.expiresAt && new Date(coupon.expiresAt).getTime() < Date.now()) return { code: normalized, discountPercent: 0, discountAmount: 0, invalid: true };
   if (coupon.maxRedemptions && coupon.redeemedCount >= coupon.maxRedemptions) return { code: normalized, discountPercent: 0, discountAmount: 0, invalid: true };
   if (coupon.plans?.length && !coupon.plans.includes(plan)) return { code: normalized, discountPercent: 0, discountAmount: 0, invalid: true };
   return { code: normalized, discountPercent: coupon.discountPercent || 0, discountAmount: coupon.discountAmount || 0 };
@@ -65,10 +65,33 @@ function discountedAmount(baseAmount, coupon = {}) {
   return Math.max(1, Math.round(afterPercent - (coupon.discountAmount || 0)));
 }
 
+function checkoutAvailable() {
+  return razorpay.isConfigured() && Boolean(process.env.RAZORPAY_WEBHOOK_SECRET);
+}
+
+function billingFailure(res, error, fallback) {
+  if (error instanceof BillingError) return res.status(error.status).json({ message: error.message });
+  logger.error(fallback, error);
+  return res.status(503).json({ message: fallback });
+}
+
+function capturedPayment(entity) {
+  if (entity?.status !== "captured" || typeof entity.id !== "string" || !/^pay_[A-Za-z0-9]+$/.test(entity.id)
+    || typeof entity.order_id !== "string" || !/^order_[A-Za-z0-9]+$/.test(entity.order_id)
+    || !Number.isSafeInteger(entity.amount) || entity.amount <= 0 || typeof entity.currency !== "string") {
+    return null;
+  }
+  return { id: entity.id, orderId: entity.order_id, amount: entity.amount, currency: entity.currency };
+}
+
 router.post("/create-order", auth, paymentLimiter, validateCreateOrder, async (req, res) => {
   try {
+    if (!checkoutAvailable()) return res.status(503).json({ message: "Razorpay checkout is unavailable." });
     const plan = normalizePlan(req.body.plan);
     if (plan === "free") return res.status(400).json({ message: "Choose a paid plan." });
+    const user = await User.findById(req.user.userId);
+    if (!user) return res.status(404).json({ message: "User not found" });
+    rejectLowerTier(user, plan);
     const config = planConfig(plan);
     const coupon = await couponDiscount(req.body.coupon, plan);
     if (coupon.invalid) return res.status(400).json({ message: "Coupon is not valid." });
@@ -89,11 +112,11 @@ router.post("/create-order", auth, paymentLimiter, validateCreateOrder, async (r
     res.status(201).json({
       order,
       keyId: razorpay.publicKey(),
-      configured: razorpay.isConfigured(),
-      message: razorpay.isConfigured() ? "Razorpay order created." : "Razorpay keys are not configured. Created a local pending order for development only.",
+      configured: true,
+      message: "Razorpay order created.",
     });
   } catch (error) {
-    res.status(500).json({ message: error.message || "Unable to create payment order." });
+    return billingFailure(res, error, "Unable to create payment order.");
   }
 });
 
@@ -102,46 +125,22 @@ router.post("/verify", auth, paymentLimiter, validateVerifyPayment, async (req, 
     const orderId = String(req.body.razorpay_order_id || req.body.orderId || "");
     const paymentId = String(req.body.razorpay_payment_id || req.body.paymentId || "");
     const signature = String(req.body.razorpay_signature || req.body.signature || "");
-    const payment = await Payment.findOne({ providerOrderId: orderId, user: req.user.userId });
-    if (!payment) return res.status(404).json({ message: "Payment order not found." });
-    if (payment.status === "paid") return res.json({ message: "Payment already verified.", payment });
     if (!razorpay.verifyPaymentSignature({ orderId, paymentId, signature })) {
       return res.status(400).json({ message: "Payment signature verification failed." });
     }
-    payment.providerPaymentId = paymentId;
-    payment.status = "paid";
-    await payment.save();
-    const plan = normalizePlan(payment.plan);
-    const config = planConfig(plan);
-    const now = new Date();
-    const end = new Date(now.getTime() + config.durationDays * 24 * 60 * 60 * 1000);
-    await Subscription.findOneAndUpdate(
-      { user: req.user.userId, plan, status: { $in: ["active", "trialing", "pending"] } },
-      { user: req.user.userId, plan, status: "active", provider: "razorpay", currentPeriodStart: now, currentPeriodEnd: end },
-      { upsert: true, new: true },
-    );
-    await User.findByIdAndUpdate(req.user.userId, {
-      $set: {
-        plan,
-        planStatus: "active",
-        planStartedAt: now,
-        planExpiresAt: end,
-        isSupporter: true,
-        isPremium: true,
-        supporterPlan: plan,
-        supporterExpiresAt: end,
-        adsDisabled: true,
-        entitlements: config.entitlements,
-      },
-    });
-    if (payment.raw?.coupon?.code) {
-      await Coupon.updateOne({ code: payment.raw.coupon.code }, { $inc: { redeemedCount: 1 } }).catch(() => {});
+    const order = await Payment.findOne({ provider: "razorpay", providerOrderId: orderId, user: req.user.userId });
+    if (!order) return res.status(404).json({ message: "Payment order not found." });
+    const captured = capturedPayment(await razorpay.fetchPayment(paymentId));
+    if (!captured || captured.id !== paymentId || captured.orderId !== orderId) {
+      return res.status(409).json({ message: "Payment has not been captured for this order." });
     }
-    const user = await User.findById(req.user.userId).select("email").lean().catch(() => null);
-    await queueEmailEvent("payment_success", { user: req.user.userId, email: user?.email || "", payload: { plan, amount: payment.amount, currency: payment.currency } });
-    res.json({ message: "Payment verified and plan activated.", payment });
-  } catch {
-    res.status(500).json({ message: "Unable to verify payment." });
+    const result = await confirmRazorpayPayment(captured, { userId: req.user.userId });
+    return res.json({
+      message: result.duplicate ? "Payment already verified." : "Payment verified and plan activated.",
+      payment: result.payment,
+    });
+  } catch (error) {
+    return billingFailure(res, error, "Unable to verify payment.");
   }
 });
 
@@ -151,88 +150,64 @@ router.get("/history", auth, async (req, res) => {
   res.json({ payments, subscriptions });
 });
 
-router.post("/webhook", webhookLimiter, express.raw({ type: "application/json" }), async (req, res) => {
+router.post("/webhook", webhookLimiter, async (req, res) => {
+  if (!process.env.RAZORPAY_WEBHOOK_SECRET) return res.status(503).json({ message: "Razorpay webhook is unavailable." });
+  const rawBody = req.rawBody;
+  if (!razorpay.verifyWebhookSignature(rawBody, req.get("x-razorpay-signature"))) {
+    return res.status(401).json({ message: "Invalid webhook signature." });
+  }
+  let event;
   try {
-    const signature = req.headers["x-razorpay-signature"];
-    const rawBody = req.rawBody || (Buffer.isBuffer(req.body) ? req.body.toString("utf8") : JSON.stringify(req.body || {}));
-    if (!razorpay.verifyWebhookSignature(rawBody, signature)) return res.status(401).json({ message: "Invalid webhook signature." });
-    const event = JSON.parse(rawBody);
-    const webhookEventId = String(event?.id || event?.payload?.payment?.entity?.id || event?.event || "");
-    if (!webhookEventId) return res.status(400).json({ message: "Webhook event id missing." });
-    try {
-      await WebhookEvent.create({ provider: "razorpay", eventId: webhookEventId, eventType: String(event?.event || ""), raw: event, status: "processed" });
-    } catch (error) {
-      if (error?.code === 11000) {
-        logger.warn("Duplicate Razorpay webhook ignored", { webhookEventId });
-        return res.json({ received: true, duplicate: true });
-      }
-      throw error;
-    }
-    if (await Payment.exists({ webhookEventId })) {
-      logger.warn("Duplicate Razorpay payment webhook ignored", { webhookEventId });
-      return res.json({ received: true, duplicate: true });
-    }
-    await Payment.create({
-      provider: "razorpay",
-      providerPaymentId: String(event?.payload?.payment?.entity?.id || ""),
-      webhookEventId,
-      status: event?.event === "payment.captured" ? "paid" : "created",
-      raw: event,
-    });
-    res.json({ received: true });
+    event = JSON.parse(rawBody.toString("utf8"));
   } catch {
-    res.status(400).json({ message: "Webhook processing failed." });
+    return res.status(400).json({ message: "Invalid webhook payload." });
+  }
+  if (event?.event !== "payment.captured") return res.json({ received: true, ignored: true });
+  const eventId = req.get("x-razorpay-event-id");
+  const payment = capturedPayment(event.payload?.payment?.entity);
+  if (!eventId || eventId.length > 160 || !payment) return res.status(400).json({ message: "Invalid captured payment event." });
+  try {
+    const { duplicate } = await confirmRazorpayPayment(payment, { eventId });
+    return res.json({ received: true, duplicate });
+  } catch (error) {
+    return billingFailure(res, error, "Webhook processing failed. Please retry.");
   }
 });
 
 router.post("/trial/start", auth, paymentLimiter, async (req, res) => {
-  const userDoc = await User.findById(req.user.userId).select("email trialUsed trialUsedAt");
-  if (!userDoc) return res.status(404).json({ message: "User not found." });
-  const existingTrial = await Subscription.exists({ user: req.user.userId, status: { $in: ["trialing", "active", "expired", "cancelled"] }, trialEndsAt: { $ne: null } });
-  if (userDoc.trialUsed || existingTrial) return res.status(409).json({ message: "Trial already used." });
-  const now = new Date();
-  const trialEndsAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-  const subscription = await Subscription.create({ user: req.user.userId, plan: "pro", status: "trialing", provider: "manual", trialEndsAt, currentPeriodStart: now, currentPeriodEnd: trialEndsAt });
-  userDoc.trialUsed = true;
-  userDoc.trialUsedAt = now;
-  await userDoc.save();
-  await queueEmailEvent("trial_expiring", { user: req.user.userId, email: userDoc.email || "", scheduledFor: new Date(trialEndsAt.getTime() - 24 * 60 * 60 * 1000), payload: { plan: "pro", trialEndsAt } });
-  res.status(201).json({ message: "7-day Pro trial started.", subscription });
+  try {
+    const subscription = await changeSubscription(req.user.userId, "trial");
+    const user = await User.findById(req.user.userId).select("email");
+    await queueEmailEvent("trial_expiring", {
+      user: req.user.userId, email: user?.email || "",
+      scheduledFor: new Date(Date.parse(subscription.trialEndsAt) - 86_400_000),
+      payload: { plan: "pro", trialEndsAt: subscription.trialEndsAt },
+    }).catch(() => {});
+    return res.status(201).json({ message: "7-day Pro trial started.", subscription });
+  } catch (error) {
+    return billingFailure(res, error, "Unable to start trial.");
+  }
 });
 
 router.post("/subscription/cancel", auth, paymentLimiter, async (req, res) => {
-  const now = new Date();
-  const subscription = await Subscription.findOneAndUpdate(
-    { user: req.user.userId, status: { $in: ["active", "trialing", "pending"] } },
-    { $set: { status: "cancelled", cancelledAt: now, cancelAtPeriodEnd: true } },
-    { new: true, sort: { createdAt: -1 } },
-  );
-  await User.findByIdAndUpdate(req.user.userId, { $set: { planStatus: "cancelled" } });
-  res.json({ message: "Subscription set to cancel at period end.", subscription });
+  try {
+    const subscription = await changeSubscription(req.user.userId, "cancel");
+    return res.json({ message: "Cancellation recorded. Access continues through any remaining paid period.", subscription });
+  } catch (error) {
+    return billingFailure(res, error, "Unable to cancel subscription.");
+  }
 });
 
 router.post("/subscription/downgrade", auth, paymentLimiter, async (req, res) => {
-  const nextPlan = normalizePlan(req.body.plan || "free");
-  if (!["free", "pro"].includes(nextPlan)) return res.status(400).json({ message: "Downgrade target must be free or pro." });
-  const config = planConfig(nextPlan);
-  const now = new Date();
-  const end = nextPlan === "free" ? null : new Date(now.getTime() + config.durationDays * 24 * 60 * 60 * 1000);
-  await Subscription.updateMany({ user: req.user.userId, status: { $in: ["active", "trialing", "pending"] } }, { $set: { status: "cancelled", cancelledAt: now, cancelAtPeriodEnd: true } });
-  await User.findByIdAndUpdate(req.user.userId, {
-    $set: {
-      plan: nextPlan,
-      planStatus: "active",
-      planStartedAt: now,
-      planExpiresAt: end,
-      isPremium: nextPlan !== "free",
-      isSupporter: nextPlan !== "free",
-      supporterPlan: nextPlan === "free" ? "none" : nextPlan,
-      supporterExpiresAt: end,
-      adsDisabled: Boolean(config.entitlements.noAds),
-      entitlements: config.entitlements,
-    },
-  });
-  res.json({ message: "Plan downgraded safely. Payment history is preserved.", plan: nextPlan });
+  if (req.body?.plan && req.body.plan !== "free") {
+    return res.status(400).json({ message: "Choose Free to end paid access, or purchase a paid plan." });
+  }
+  try {
+    await changeSubscription(req.user.userId, "free");
+    return res.json({ message: "Plan changed to Free.", plan: "free" });
+  } catch (error) {
+    return billingFailure(res, error, "Unable to change plan.");
+  }
 });
 
 router.post("/coupon/validate", paymentLimiter, async (req, res) => {
@@ -244,7 +219,7 @@ router.post("/coupon/validate", paymentLimiter, async (req, res) => {
 });
 
 router.get("/plans", (_req, res) => {
-  res.json({ plans: PLANS, razorpayConfigured: razorpay.isConfigured() });
+  res.json({ plans: PLANS, razorpayConfigured: checkoutAvailable() });
 });
 
 export default router;

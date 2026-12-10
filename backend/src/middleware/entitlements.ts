@@ -2,38 +2,26 @@
 import User from "../models/User";
 import { entitlementsForPlan, getPlanLimits, normalizePlan } from "../config/plans";
 
-async function syncExpiredPlan(user) {
-  if (!user?.planExpiresAt || new Date(user.planExpiresAt).getTime() >= Date.now()) return false;
-  user.plan = "free";
-  user.planStatus = "expired";
-  user.isPremium = false;
-  user.isSupporter = false;
-  user.supporterPlan = "none";
-  user.adsDisabled = false;
-  user.entitlements = {};
-  await user.save().catch(() => {});
-  return true;
-}
+import { hasPlanAccess, planExpired } from "../services/planAccess";
 
 async function getUserEntitlements(userId) {
-  const user = await User.findById(userId).select("plan planStatus isPremium isSupporter entitlements planExpiresAt");
+  const user = await User.findById(userId).select("plan supporterPlan planStatus isPremium isSupporter entitlements planExpiresAt supporterExpiresAt");
   if (!user) return { plan: "free", entitlements: {}, limits: getPlanLimits("free") };
-  const expired = await syncExpiredPlan(user);
-  const plan = expired ? "free" : normalizePlan(user.plan);
+  const active = hasPlanAccess(user);
+  const plan = getUserPlan(user);
   return {
     plan,
-    entitlements: expired ? {} : entitlementsForPlan(plan, user.entitlements),
+    entitlements: active ? entitlementsForPlan(plan, user.entitlements) : {},
     limits: getPlanLimits(plan),
-    planStatus: user.planStatus || "active",
-    planExpiresAt: user.planExpiresAt || null,
-    isPremium: !expired && Boolean(user.isPremium || user.isSupporter || plan !== "free"),
+    planStatus: planExpired(user) ? "expired" : user.planStatus || "active",
+    planExpiresAt: user.planExpiresAt ?? user.supporterExpiresAt ?? null,
+    isPremium: active,
   };
 }
 
 function getUserPlan(user) {
-  if (!user) return "free";
-  const expired = user.planExpiresAt && new Date(user.planExpiresAt).getTime() < Date.now();
-  return expired ? "free" : normalizePlan(user.plan);
+  if (!user || !hasPlanAccess(user)) return "free";
+  return normalizePlan(user.plan === "free" ? user.supporterPlan : user.plan || user.supporterPlan);
 }
 
 function requirePlan(allowedPlans = []) {
@@ -74,5 +62,4 @@ export { getPlanLimits,
   getUserEntitlements,
   hasFeature,
   requireFeature,
-  requirePlan,
-  syncExpiredPlan, };
+  requirePlan, };

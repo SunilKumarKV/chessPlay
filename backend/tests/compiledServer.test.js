@@ -433,3 +433,157 @@ test('a timed match survives disconnect and restart, and an expired clock is fin
   assert.equal(result.gameState.status, 'resigned');
 
 });
+
+test('manual payment proof retries and concurrent approvals grant one plan and one referral reward', async (t) => {
+  const admin = account();
+  const buyer = account();
+  const referrer = account();
+  const baseURL = await startServer(t, {
+    EMAIL_OTP_ENABLED: 'false', ADMIN_EMAILS: admin.email, UPI_ID: 'chessplay@testbank',
+  });
+  const { prisma } = require('../dist/lib/prisma');
+  const sessions = await Promise.all([admin, buyer, referrer].map(async (credentials) => {
+    const response = await request(baseURL, '/register', { body: credentials });
+    assert.equal(response.status, 201);
+    return response.json();
+  }));
+  const [reviewer, payer, friend] = sessions;
+  const referral = await prisma.documentRecord.create({ data: { collection: 'Referral', data: {
+    referred: payer.user.id, referrer: friend.user.id, status: 'joined',
+  } } });
+  t.after(() => prisma.documentRecord.deleteMany({ where: {
+    OR: [
+      { id: { in: [referral.id, ...sessions.map(({ user }) => user.id)] } },
+      ...sessions.map(({ user }) => ({ data: { path: ['user'], equals: user.id } })),
+    ],
+  } }));
+
+  const body = { plan: 'pro', paymentMethod: 'upi', amount: 99, utr: `UTR${randomBytes(6).toString('hex')}` };
+  const submit = () => request(baseURL, '/upi-request', { prefix: '/api/billing', token: payer.socketToken, body });
+  const submitted = await Promise.all([submit(), submit()]);
+  assert.deepEqual(submitted.map(({ status }) => status).sort(), [200, 201]);
+  const [first, retry] = await Promise.all(submitted.map((response) => response.json()));
+  assert.equal(first.request.id, retry.request.id);
+  assert.equal(first.request.status, 'pending');
+
+  const review = (action, payload = {}) => request(baseURL, `/admin/requests/${first.request.id}/${action}`, {
+    prefix: '/api/billing', token: reviewer.socketToken, method: 'PATCH', body: payload,
+  });
+  const approved = await Promise.all([review('approve'), review('approve')]);
+  assert.deepEqual(approved.map(({ status }) => status), [200, 200]);
+  const grants = await Promise.all(approved.map((response) => response.json()));
+  assert.equal(grants[0].billing.planExpiresAt, grants[1].billing.planExpiresAt);
+  assert.equal(grants[0].billing.isPremium, true);
+  assert.equal((await review('reject', { reason: 'Test receipt cannot be checked' })).status, 409);
+  const subscriptions = await prisma.documentRecord.findMany({ where: { collection: 'Subscription', data: {
+    path: ['user'], equals: payer.user.id,
+  } } });
+  assert.equal(subscriptions.length, 1);
+  const rewarded = await prisma.documentRecord.findUniqueOrThrow({ where: { id: friend.user.id } });
+  assert.equal(rewarded.data.coins, 500);
+  assert.equal((await prisma.documentRecord.findUniqueOrThrow({ where: { id: referral.id } })).data.status, 'rewarded');
+  const trial = await request(baseURL, '/trial/start', { prefix: '/api/payments', token: friend.socketToken, body: {} });
+  assert.equal(trial.status, 201);
+  assert.equal((await trial.json()).subscription.status, 'trialing');
+  const secondTrial = await request(baseURL, '/trial/start', { prefix: '/api/payments', token: friend.socketToken, body: {} });
+  assert.equal(secondTrial.status, 409);
+});
+
+test('signed Razorpay capture retries atomically and paid access ends at expiry', async (t) => {
+  const webhookSecret = 'test-fixture-webhook-secret-00001';
+  const baseURL = await startServer(t, { EMAIL_OTP_ENABLED: 'false', RAZORPAY_WEBHOOK_SECRET: webhookSecret });
+  const { prisma } = require('../dist/lib/prisma');
+  const response = await request(baseURL, '/register', { body: account() });
+  assert.equal(response.status, 201);
+  const { user, socketToken } = await response.json();
+  const suffix = randomBytes(8).toString('hex');
+  const orderId = `order_${suffix}`;
+  const paymentId = `pay_${suffix}`;
+  const eventId = `event_${suffix}`;
+  const order = await prisma.documentRecord.create({ data: { collection: 'Payment', data: {
+    provider: 'razorpay', providerOrderId: orderId, amount: 99, currency: 'INR',
+    status: 'created', plan: 'pro', user: 'unavailable-account',
+  } } });
+  t.after(() => prisma.documentRecord.deleteMany({ where: {
+    OR: [
+      { id: { in: [user.id, order.id] } },
+      { data: { path: ['user'], equals: user.id } },
+      { data: { path: ['eventId'], equals: eventId } },
+    ],
+  } }));
+
+  const event = { event: 'payment.captured', payload: { payment: { entity: {
+    id: paymentId, order_id: orderId, amount: 9900, currency: 'INR', status: 'captured',
+  } } } };
+  function send(payload = event, validSignature = true) {
+    const raw = JSON.stringify(payload, null, 2);
+    const signature = createHmac('sha256', webhookSecret).update(raw).digest('hex');
+    return fetch(`${baseURL}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json', 'x-razorpay-event-id': eventId,
+        'x-razorpay-signature': validSignature ? signature : 'invalid-test-signature',
+      },
+      body: raw,
+    });
+  }
+  assert.equal((await send(event, false)).status, 401);
+  assert.equal((await send()).status, 409);
+  const pending = await prisma.documentRecord.findUniqueOrThrow({ where: { id: order.id } });
+  assert.equal(pending.data.status, 'created');
+  assert.equal(await prisma.documentRecord.count({ where: { collection: 'WebhookEvent', data: { path: ['eventId'], equals: eventId } } }), 0);
+  await prisma.documentRecord.update({ where: { id: order.id }, data: { data: { ...pending.data, user: user.id } } });
+  const wrongAmount = structuredClone(event);
+  wrongAmount.payload.payment.entity.amount = 9800;
+  assert.equal((await send(wrongAmount)).status, 409);
+
+  // Force the order write to fail after the transaction has attempted the entitlement grant.
+  await prisma.$executeRaw`ALTER TABLE document_records ADD CONSTRAINT test_reject_paid_write
+    CHECK (collection <> 'Payment' OR data->>'status' <> 'paid') NOT VALID`;
+  try {
+    assert.equal((await send()).status, 503);
+    const rolledBack = await prisma.documentRecord.findUniqueOrThrow({ where: { id: user.id } });
+    assert.equal(rolledBack.data.plan, 'free');
+    assert.equal(await prisma.documentRecord.count({ where: { collection: 'Subscription', data: {
+      path: ['user'], equals: user.id,
+    } } }), 0);
+  } finally {
+    await prisma.$executeRaw`ALTER TABLE document_records DROP CONSTRAINT test_reject_paid_write`;
+  }
+
+
+  const delivered = await Promise.all([send(), send()]);
+  assert.deepEqual(delivered.map((result) => result.status), [200, 200]);
+  const receipts = await Promise.all(delivered.map((result) => result.json()));
+  assert.deepEqual(receipts.map(({ duplicate }) => duplicate).sort(), [false, true]);
+  assert.equal(await prisma.documentRecord.count({ where: { collection: 'Subscription', data: { path: ['user'], equals: user.id } } }), 1);
+  assert.equal(await prisma.documentRecord.count({ where: { collection: 'EmailEvent', AND: [
+    { data: { path: ['user'], equals: user.id } }, { data: { path: ['type'], equals: 'payment_success' } },
+  ] } }), 1);
+
+  const cancel = await request(baseURL, '/subscription/cancel', { prefix: '/api/payments', token: socketToken, body: {} });
+  assert.equal(cancel.status, 200);
+  assert.equal((await cancel.json()).subscription.cancelAtPeriodEnd, true);
+  async function access() {
+    const result = await request(baseURL, '/entitlements', { prefix: '/api/me', token: socketToken });
+    assert.equal(result.status, 200);
+    return result.json();
+  }
+  assert.equal((await access()).plan, 'pro');
+  const current = await prisma.documentRecord.findUniqueOrThrow({ where: { id: user.id } });
+  await prisma.documentRecord.update({ where: { id: user.id }, data: { data: {
+    ...current.data, planExpiresAt: new Date(Date.now() - 5000).toISOString(),
+  } } });
+  const expired = await access();
+  assert.equal(expired.plan, 'free');
+  assert.deepEqual(expired.entitlements, {});
+  assert.equal(expired.planStatus, 'expired');
+
+  const paidDowngrade = await request(baseURL, '/subscription/downgrade', {
+    prefix: '/api/payments', token: socketToken, body: { plan: 'pro' },
+  });
+  assert.equal(paidDowngrade.status, 400);
+
+  const unsupported = await request(baseURL, '/webhooks/stripe', { prefix: '/api/billing', body: {} });
+  assert.equal(unsupported.status, 503);
+});

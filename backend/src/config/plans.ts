@@ -74,7 +74,7 @@ const LEGACY_PLAN_ALIASES = {
 
 function normalizePlan(plan) {
   const value = String(plan || "free");
-  return PLANS[value] ? value : LEGACY_PLAN_ALIASES[value] || "free";
+  return Object.hasOwn(PLANS, value) ? value : Object.hasOwn(LEGACY_PLAN_ALIASES, value) ? LEGACY_PLAN_ALIASES[value] : "free";
 }
 
 function planConfig(plan) {

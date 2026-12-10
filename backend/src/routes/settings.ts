@@ -1,6 +1,7 @@
 // @ts-nocheck
 import express from "express";
 import auth from "../middleware/auth";
+import { hasPlanAccess, planExpired } from "../services/planAccess";
 import User from "../models/User";
 
 const router = express.Router();
@@ -124,13 +125,8 @@ function settingsFromUser(user) {
 }
 
 function safeUser(user) {
-  const latestStatus = user.planStatus === "pending"
-    ? "pending"
-    : user.isSupporter
-      ? "supporter"
-      : user.planStatus === "cancelled" || user.planStatus === "expired"
-        ? "rejected"
-        : "free";
+  const active = hasPlanAccess(user);
+  const latestStatus = active ? "supporter" : planExpired(user) ? "expired" : user.planStatus === "pending" ? "pending" : "free";
 
   return {
     id: String(user._id),
@@ -140,17 +136,17 @@ function safeUser(user) {
     country: user.country || "US",
     bio: user.bio || "",
     isAdmin: Boolean(user.isAdmin),
-    isSupporter: Boolean(user.isSupporter),
-    adsDisabled: Boolean(user.adsDisabled),
-    plan: user.plan || "free",
-    planStatus: user.planStatus || "active",
+    isSupporter: active && Boolean(user.isSupporter),
+    adsDisabled: active && Boolean(user.adsDisabled),
+    plan: active ? user.plan || "free" : "free",
+    planStatus: planExpired(user) ? "expired" : user.planStatus || "active",
     supporterStatus: latestStatus,
   };
 }
 
 router.get("/me", auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.userId).select("username email avatar country bio privacy settings isAdmin isSupporter adsDisabled plan planStatus");
+    const user = await User.findById(req.user.userId).select("username email avatar country bio privacy settings isAdmin isSupporter isPremium adsDisabled plan planStatus planExpiresAt supporterExpiresAt");
     if (!user) return res.status(404).json({ message: "User not found" });
     res.json({ user: safeUser(user), settings: settingsFromUser(user) });
   } catch (error) {

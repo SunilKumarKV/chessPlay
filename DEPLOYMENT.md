@@ -28,6 +28,12 @@ Configure your Vercel project with the following properties:
 - **Install Command**: `corepack enable && corepack prepare pnpm@10.15.0 --activate && pnpm install --frozen-lockfile`
 - **Output Directory**: `dist`
 
+### Payment configuration
+
+Web pricing displays configured UPI, bank transfer, and PayPal manual payment methods. Configure the corresponding backend variables before accepting payments. An administrator verifies the submitted reference before ChessPlay activates the plan.
+
+For Razorpay API checkout, use test-mode keys first. Configure Razorpay to send `payment.captured` to `/api/payments/webhook` and set `RAZORPAY_WEBHOOK_SECRET` to the matching secret. Verify capture and retry behavior before switching to live keys. Stripe and PayPal automated webhook checkout are disabled.
+
 ### 2. Backend App (Render Web Service)
 Configure your Render Web Service with the following properties:
 - **Environment**: Node

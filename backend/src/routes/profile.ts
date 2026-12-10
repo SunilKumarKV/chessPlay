@@ -4,11 +4,12 @@ import { isValidId } from "../utils/id";
 import User from "../models/User";
 import Game from "../models/Game";
 import auth from "../middleware/auth";
+import { hasPlanAccess, planExpired } from "../services/planAccess";
 
 const router = express.Router();
 
-const USER_SELECT = "username email avatar bio country title rating gamesPlayed gamesWon gamesLost gamesDrawn createdAt isSupporter isPremium isAdmin adsDisabled plan planStatus supporterPlan supporterSince settings privacy friends badges";
-const PUBLIC_SELECT = "username avatar bio country title rating gamesPlayed gamesWon gamesLost gamesDrawn createdAt isSupporter isPremium isAdmin adsDisabled plan planStatus supporterPlan supporterSince settings privacy badges";
+const USER_SELECT = "username email avatar bio country title rating gamesPlayed gamesWon gamesLost gamesDrawn createdAt isSupporter isPremium isAdmin adsDisabled plan planStatus planExpiresAt supporterExpiresAt supporterPlan supporterSince settings privacy friends badges";
+const PUBLIC_SELECT = "username avatar bio country title rating gamesPlayed gamesWon gamesLost gamesDrawn createdAt isSupporter isPremium isAdmin adsDisabled plan planStatus planExpiresAt supporterExpiresAt supporterPlan supporterSince settings privacy badges";
 
 function cleanText(value, maxLength = 160) {
   return String(value || "")
@@ -19,13 +20,15 @@ function cleanText(value, maxLength = 160) {
 }
 
 function normalizePlan(user) {
-  if (user.isSupporter || user.isPremium || user.planStatus === "active" && user.plan !== "free") return "Supporter";
+  if (hasPlanAccess(user)) return "Supporter";
+  if (planExpired(user)) return "Expired";
   if (user.planStatus === "pending") return "Pending verification";
   if (user.planStatus === "cancelled" || user.planStatus === "expired") return "Rejected";
   return "Free";
 }
 
 function relationshipSafeUser(user, ownProfile = false) {
+  const active = hasPlanAccess(user);
   const settings = user.settings || {};
   const privacy = settings.privacy || {};
   const gamesPlayed = Number(user.gamesPlayed || 0);
@@ -52,15 +55,15 @@ function relationshipSafeUser(user, ownProfile = false) {
     draws,
     joinedAt: user.createdAt,
     createdAt: user.createdAt,
-    isSupporter: Boolean(user.isSupporter || user.isPremium),
-    isPremium: Boolean(user.isPremium),
+    isSupporter: active && Boolean(user.isSupporter || user.isPremium),
+    isPremium: active && Boolean(user.isPremium),
     isAdmin: Boolean(user.isAdmin),
-    adsDisabled: Boolean(user.adsDisabled || user.entitlements?.noAds),
+    adsDisabled: active && Boolean(user.adsDisabled || user.entitlements?.noAds),
     plan: normalizePlan(user),
-    planStatus: user.planStatus || "active",
-    supporterPlan: user.supporterPlan || "none",
+    planStatus: planExpired(user) ? "expired" : user.planStatus || "active",
+    supporterPlan: active ? user.supporterPlan || "none" : "none",
     supporterSince: user.supporterSince || null,
-    selectedBadge: settings.appearance?.selectedBadge || user.badges?.selected || (user.isSupporter || user.isPremium ? "supporter" : "new-player"),
+    selectedBadge: settings.appearance?.selectedBadge || user.badges?.selected || (active ? "supporter" : "new-player"),
     earnedBadges: ownProfile ? (user.badges?.earned || ["new-player", "active-player", "community-member"]) : undefined,
     settings: ownProfile ? settings : undefined,
     privacy: {

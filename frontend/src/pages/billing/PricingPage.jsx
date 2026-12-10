@@ -68,9 +68,6 @@ const COMPARISON = [
 ];
 
 const SUPPORT_EMAIL = import.meta.env.VITE_SUPPORT_EMAIL || "devwithsunilyt@gmail.com";
-const FALLBACK_PAYPAL = import.meta.env.VITE_SUPPORT_PAYPAL_EMAIL || "";
-const FALLBACK_UPI = import.meta.env.VITE_SUPPORT_UPI_ID || "";
-const FALLBACK_BANK = import.meta.env.VITE_SUPPORT_BANK_LABEL || "";
 
 function normalizePlans(plans) {
   return {
@@ -110,7 +107,7 @@ export default function PricingPage({ user, onBack, onNavigate }) {
   const [billing, setBilling] = useState(null);
   const [requests, setRequests] = useState([]);
   const [selectedPlan, setSelectedPlan] = useState("supporter_monthly");
-  const [paymentMethod, setPaymentMethod] = useState("upi");
+  const [chosenMethod, setPaymentMethod] = useState("");
   const [form, setForm] = useState({ amount: "", reference: "", paymentDate: new Date().toISOString().slice(0, 10), note: "", payerEmail: "" });
   const [loadingPlans, setLoadingPlans] = useState(true);
   const [loadingBilling, setLoadingBilling] = useState(false);
@@ -165,26 +162,27 @@ export default function PricingPage({ user, onBack, onNavigate }) {
     };
   }, [user]);
 
-  useEffect(() => {
-    const plan = plans[selectedPlan] || FALLBACK_PLANS.supporter_monthly;
-    setForm((current) => ({ ...current, amount: String(methodAmount(paymentMethod, plan)) }));
-  }, [paymentMethod, plans, selectedPlan]);
-
   const selected = plans[selectedPlan] || FALLBACK_PLANS.supporter_monthly;
   const allMethods = useMemo(() => {
-    const configured = [...(methods?.india || []), ...(methods?.global || [])];
-    return PAYMENT_METHODS.map((method) => {
-      const match = configured.find((item) => item.id === method.id);
-      return { ...method, ...(match || {}) };
+    const available = [...(methods?.india || []), ...(methods?.global || [])];
+    return PAYMENT_METHODS.flatMap((method) => {
+      const match = available.find((item) => item.id === method.id && item.configured);
+      return match ? [{ ...method, ...match }] : [];
     });
   }, [methods]);
-  const selectedMethod = allMethods.find((method) => method.id === paymentMethod) || allMethods[0];
-  const upiId = selectedMethod?.upiId || methods?.india?.find((method) => method.id === "upi")?.upiId || FALLBACK_UPI;
-  const paypalEmail = selectedMethod?.paypalEmail || methods?.global?.find((method) => method.id === "paypal")?.paypalEmail || FALLBACK_PAYPAL;
-  const bankDetails = selectedMethod?.bank || methods?.india?.find((method) => method.id === "bank")?.bank || null;
-  const bankText = bankDetails?.accountName ? `${bankDetails.accountName} · ${bankDetails.bankName} · ${bankDetails.accountNumber} · ${bankDetails.ifsc}` : FALLBACK_BANK;
+  const selectedMethod = allMethods.find((method) => method.id === chosenMethod) || allMethods[0];
+  const paymentMethod = selectedMethod?.id || "";
+  const upiId = selectedMethod?.upiId;
+  const paypalEmail = selectedMethod?.paypalEmail;
+  const paypalCheckout = selectedMethod?.checkoutUrl;
+  const bankDetails = selectedMethod?.bank;
+  const bankText = bankDetails?.accountName ? `${bankDetails.accountName} · ${bankDetails.bankName} · ${bankDetails.accountNumber} · ${bankDetails.ifsc}` : "";
+
+  useEffect(() => {
+    setForm((current) => ({ ...current, amount: String(methodAmount(paymentMethod, selected)) }));
+  }, [paymentMethod, selected]);
   const currentStatus = statusLabel(billing, requests);
-  const canSubmit = Boolean(user && !user.isGuest && !submitting);
+  const canSubmit = Boolean(user && !user.isGuest && selectedMethod && !submitting);
 
   const copyText = async (label, value) => {
     if (!value) return;
@@ -198,7 +196,7 @@ export default function PricingPage({ user, onBack, onNavigate }) {
     const minimum = methodAmount(paymentMethod, selected);
     if (!Number.isFinite(amount) || amount < minimum) return `Minimum amount for this plan is ${paymentMethod === "paypal" ? "$" : "₹"}${minimum}.`;
     if (!String(form.reference).trim() || String(form.reference).trim().length < 6) return "Enter a valid transaction/reference ID with at least 6 characters.";
-    if (!PAYMENT_METHODS.some((method) => method.id === paymentMethod)) return "Choose a valid payment method.";
+    if (!selectedMethod) return "Choose a valid payment method.";
     if (paymentMethod === "paypal" && form.payerEmail && !/^\S+@\S+\.\S+$/.test(form.payerEmail)) return "Enter a valid PayPal payer email or leave it blank.";
     return "";
   };
@@ -223,7 +221,6 @@ export default function PricingPage({ user, onBack, onNavigate }) {
         amount: Number(form.amount),
         paymentMethod,
         utr: form.reference.trim(),
-        upiId: paymentMethod === "upi" ? "payer@manual" : "",
         bankReference: paymentMethod === "bank" ? form.reference.trim() : "",
         providerReference: paymentMethod === "paypal" ? form.reference.trim() : "",
         payerEmail: form.payerEmail.trim(),
@@ -232,7 +229,7 @@ export default function PricingPage({ user, onBack, onNavigate }) {
       };
       const data = await apiClient("/api/billing/upi-request", { method: "POST", body: JSON.stringify(body) });
       setSuccess(data.message || "Payment request submitted for verification.");
-      setRequests((items) => [data.request, ...items]);
+      setRequests((items) => [data.request, ...items.filter((item) => item._id !== data.request._id)]);
       setForm({ amount: String(methodAmount(paymentMethod, selected)), reference: "", paymentDate: new Date().toISOString().slice(0, 10), note: "", payerEmail: "" });
     } catch (err) {
       setError(err.message || "Unable to submit request. Please try again.");
@@ -268,7 +265,6 @@ export default function PricingPage({ user, onBack, onNavigate }) {
           const plan = plans[key] || FALLBACK_PLANS[key];
           const isFree = key === "free";
           const active = selectedPlan === key;
-          const comingSoon = key !== "free";
           return (
             <article key={key} className={`rounded-3xl border p-5 ${active && !isFree ? "border-amber-300 bg-amber-300/10" : "border-white/10 bg-white/[0.04]"}`}>
               <div className="flex items-start justify-between gap-3">
@@ -278,7 +274,6 @@ export default function PricingPage({ user, onBack, onNavigate }) {
                 </div>
                 <div className="grid justify-items-end gap-2">
                   <span className="rounded-full border border-white/10 bg-white/10 px-3 py-1 text-sm font-black text-amber-200">{isFree ? "₹0" : `₹${plan.amount}`}</span>
-                  {comingSoon ? <span className="rounded-full border border-sky-300/20 bg-sky-300/10 px-2 py-1 text-[10px] font-black uppercase tracking-[0.12em] text-sky-100">Checkout soon</span> : null}
                 </div>
               </div>
               <ul className="mt-5 space-y-2 text-sm text-slate-300">
@@ -296,9 +291,8 @@ export default function PricingPage({ user, onBack, onNavigate }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-xl font-black">Plan comparison</h2>
-            <p className="mt-1 text-sm text-slate-400">Premium UI is connected safely. Live checkout still depends on configured payment keys and backend verification.</p>
+            <p className="mt-1 text-sm text-slate-400">Supporter plans activate after payment review.</p>
           </div>
-          <span className="rounded-full border border-amber-300/30 bg-amber-300/10 px-3 py-1 text-xs font-black text-amber-100">No fake activation</span>
         </div>
         <div className="mt-4 overflow-x-auto">
           <table className="min-w-[760px] w-full text-left text-sm">
@@ -328,11 +322,12 @@ export default function PricingPage({ user, onBack, onNavigate }) {
             <span className={`rounded-full border px-3 py-1 text-xs font-black ${statusClass(currentStatus)}`}>{loadingBilling ? "Loading status" : currentStatus}</span>
           </div>
 
-          <ol className="mt-4 grid gap-3 text-sm text-slate-300 sm:grid-cols-3">
+          {!loadingPlans && !allMethods.length && <p className="mt-4 text-sm text-slate-300">Payment methods are currently unavailable. Contact {SUPPORT_EMAIL} for help.</p>}
+          {selectedMethod && <ol className="mt-4 grid gap-3 text-sm text-slate-300 sm:grid-cols-3">
             <li className="rounded-2xl border border-white/10 bg-black/20 p-3"><b>1.</b> Send payment</li>
             <li className="rounded-2xl border border-white/10 bg-black/20 p-3"><b>2.</b> Copy reference ID</li>
             <li className="rounded-2xl border border-white/10 bg-black/20 p-3"><b>3.</b> Submit request</li>
-          </ol>
+          </ol>}
 
           <div className="mt-5 grid gap-3 sm:grid-cols-3">
             {allMethods.map((method) => (
@@ -343,7 +338,7 @@ export default function PricingPage({ user, onBack, onNavigate }) {
             ))}
           </div>
 
-          <div className="mt-5 rounded-2xl border border-dashed border-amber-300/30 bg-black/20 p-4">
+          {selectedMethod && <div className="mt-5 rounded-2xl border border-dashed border-amber-300/30 bg-black/20 p-4">
             <p className="text-xs font-bold uppercase tracking-[0.2em] text-slate-500">Selected payment detail</p>
             {paymentMethod === "upi" && (
               <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -353,7 +348,8 @@ export default function PricingPage({ user, onBack, onNavigate }) {
             )}
             {paymentMethod === "paypal" && (
               <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <span className="break-all font-mono text-amber-200">{paypalEmail || "Payment details are being updated. Please contact support."}</span>
+                {paypalEmail && <span className="break-all font-mono text-amber-200">{paypalEmail}</span>}
+                {paypalCheckout && <a href={paypalCheckout} target="_blank" rel="noreferrer" className="underline">Open PayPal</a>}
                 <button type="button" disabled={!paypalEmail} onClick={() => copyText("PayPal email", paypalEmail)} className="rounded-lg bg-white/10 px-3 py-2 text-xs font-bold hover:bg-white/15 disabled:opacity-50">Copy PayPal</button>
               </div>
             )}
@@ -364,7 +360,7 @@ export default function PricingPage({ user, onBack, onNavigate }) {
               </div>
             )}
             <p className="mt-3 text-xs text-slate-500">Do not share passwords, OTPs, card details, or private banking credentials. Only submit the payment reference ID.</p>
-          </div>
+          </div>}
           {copied && <p className="mt-3 rounded-xl border border-emerald-400/30 bg-emerald-400/10 p-3 text-sm text-emerald-200">{copied}</p>}
         </section>
 
@@ -376,10 +372,10 @@ export default function PricingPage({ user, onBack, onNavigate }) {
               <p className="mt-1 text-sm">You can still view plans and payment options while logged out.</p>
             </div>
           ) : null}
-          <form onSubmit={submitRequest} className="mt-4 grid gap-4 sm:grid-cols-2">
+          {selectedMethod && <form onSubmit={submitRequest} className="mt-4 grid gap-4 sm:grid-cols-2">
             <label className="text-sm font-bold text-slate-300">Payment method
               <select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)} className="mt-2 w-full rounded-xl border border-white/10 bg-black/30 px-3 py-3 text-white outline-none focus:border-amber-300">
-                {PAYMENT_METHODS.map((method) => <option key={method.id} value={method.id}>{method.label}</option>)}
+                {allMethods.map((method) => <option key={method.id} value={method.id}>{method.label}</option>)}
               </select>
             </label>
             <label className="text-sm font-bold text-slate-300">Amount
@@ -405,7 +401,7 @@ export default function PricingPage({ user, onBack, onNavigate }) {
               <button type="submit" disabled={!canSubmit} className="rounded-xl bg-amber-300 px-5 py-3 font-black text-black hover:bg-amber-200 disabled:cursor-not-allowed disabled:opacity-50">{submitting ? "Submitting request..." : "Submit for verification"}</button>
               <button type="button" onClick={() => onNavigate?.("billing")} className="rounded-xl border border-white/10 px-5 py-3 font-bold text-slate-200 hover:bg-white/10">View payment history</button>
             </div>
-          </form>
+          </form>}
         </section>
       </div>
 
