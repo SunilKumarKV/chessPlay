@@ -587,3 +587,116 @@ test('signed Razorpay capture retries atomically and paid access ends at expiry'
   const unsupported = await request(baseURL, '/webhooks/stripe', { prefix: '/api/billing', body: {} });
   assert.equal(unsupported.status, 503);
 });
+
+test('daily puzzles resume from server progress and charge quota and solves once', async (t) => {
+  const { Chess } = require('chess.js');
+  const { prisma } = require('../dist/lib/prisma');
+  const baseURL = await startServer(t, { EMAIL_OTP_ENABLED: 'false' });
+  const players = await Promise.all([account(), account()].map(async (credentials) => {
+    const registration = await request(baseURL, '/register', { body: credentials });
+    assert.equal(registration.status, 201);
+    return registration.json();
+  }));
+  const [first, second] = players;
+  const freshIds = [];
+  t.after(async () => {
+    await prisma.documentRecord.deleteMany({ where: { OR: [
+      { id: { in: [...freshIds, first.user.id, second.user.id] } },
+      ...players.map(({ user }) => ({ data: { path: ['user'], equals: user.id } })),
+      ...freshIds.map((id) => ({ collection: 'PuzzleDailySelection', data: { path: ['puzzle'], equals: id } })),
+    ] } });
+  });
+  async function seed() {
+    const puzzleId = `test-${randomBytes(6).toString('hex')}`;
+    const row = await prisma.documentRecord.create({ data: {
+      collection: 'Puzzle', data: {
+        puzzleId, fen: new Chess().fen(), moves: ['e2e4', 'e7e5', 'g1f3', 'b8c6'],
+        difficulty: 'beginner', rating: 850, isActive: true, isPremium: false, themes: ['fork'],
+      },
+    } });
+    freshIds.push(row.id);
+    return row;
+  }
+  const seeds = await Promise.all(Array.from({ length: 7 }, seed));
+  const puzzles = (path, token = first.socketToken, body) => request(baseURL, path, {
+    prefix: '/api/puzzles', token, body,
+  });
+  const json = async (response, status = 200) => {
+    const payload = await response.json();
+    assert.equal(response.status, status, JSON.stringify(payload));
+    return payload;
+  };
+
+  const dailyResponses = await Promise.all([puzzles('/daily'), puzzles('/daily')]);
+  const [initial, repeat] = await Promise.all(dailyResponses.map((r) => json(r)));
+  assert.equal(initial.puzzle.id, repeat.puzzle.id);
+  assert.equal(initial.limits.used, 1);
+  assert.equal(repeat.limits.used, 1);
+  assert.equal(initial.dailyDate, new Date().toISOString().slice(0, 10));
+  await seed(); // A catalog import during the day must not change a published selection.
+  const otherDaily = await json(await puzzles('/daily', second.socketToken));
+  assert.equal(otherDaily.puzzle.id, initial.puzzle.id);
+
+  const puzzle = initial.puzzle;
+  const unissued = seeds.find((row) => row.id !== puzzle.id);
+  await json(await puzzles(`/${unissued.id}/hint`, second.socketToken, { moveIndex: 1 }), 409);
+  await json(await puzzles(`/${puzzle.id}/submit`, first.socketToken, { move: 'b8c6', moveIndex: 3, revision: 0 }), 409);
+
+  const tips = await Promise.all([
+    puzzles(`/${puzzle.id}/hint`, first.socketToken, { moveIndex: 1, revision: 0 }),
+    puzzles(`/${puzzle.id}/hint`, first.socketToken, { moveIndex: 1, revision: 0 }),
+  ]);
+  assert.deepEqual(tips.map((r) => r.status).sort(), [200, 429]);
+  const tip = await json(tips.find((r) => r.status === 200));
+  assert.equal(tip.hint.type, 'piece');
+  assert.equal(tip.hint.from, 'e7');
+  assert.equal(tip.hint.to, undefined);
+
+  const submit = (move, moveIndex, revision) => puzzles(`/${puzzle.id}/submit`, first.socketToken, { move, moveIndex, revision });
+  const moved = await json(await submit('e7e5', 1, 0));
+  assert.equal(moved.opponentMove, 'g1f3');
+  assert.equal(moved.moveIndex, 3);
+  const resumed = await json(await puzzles('/daily'));
+  assert.equal(resumed.puzzle.fen, moved.fen);
+  assert.equal(resumed.puzzle.moveIndex, 3);
+  assert.equal(resumed.puzzle.revision, moved.revision);
+  assert.equal(resumed.puzzle.hintsUsed, 1);
+  assert.equal(resumed.limits.used, 1);
+
+  const completions = await Promise.all([submit('b8c6', 3, moved.revision), submit('b8c6', 3, moved.revision)]);
+  const [solved, duplicate] = await Promise.all(completions.map((r) => json(r)));
+  assert.equal(solved.completed, true);
+  assert.deepEqual(duplicate, solved);
+  const completedDaily = await json(await puzzles('/daily?fresh=1'));
+  assert.equal(completedDaily.puzzle.completed, true);
+  const replay = await json(await puzzles(`/${puzzle.id}/reset`, first.socketToken, { moveIndex: 4, revision: solved.revision }));
+  assert.equal(replay.puzzle.moveIndex, 1);
+  assert.equal(replay.puzzle.hintsUsed, 1);
+  const oldAttempt = await prisma.documentRecord.findFirstOrThrow({ where: {
+    collection: 'PuzzleAttempt', AND: [
+      { data: { path: ['user'], equals: first.user.id } },
+      { data: { path: ['puzzleId'], equals: puzzle.puzzleId } },
+    ],
+  } });
+  // Older restarted attempts kept completedAt without an explicit first-solve marker.
+  await prisma.documentRecord.update({ where: { id: oldAttempt.id }, data: {
+    data: { ...oldAttempt.data, firstSolvedAt: null },
+  } });
+  const repeatedMove = await json(await submit('e7e5', 1, replay.puzzle.revision));
+  assert.equal((await json(await submit('b8c6', 3, repeatedMove.revision))).completed, true);
+  const scored = await prisma.documentRecord.findUniqueOrThrow({ where: { id: puzzle.id } });
+  assert.equal(scored.data.solves, 1);
+  const user = await prisma.documentRecord.findUniqueOrThrow({ where: { id: first.user.id } });
+  assert.equal(user.data.puzzlesSolved, 1);
+  assert.equal((await json(await puzzles('/stats/me'))).stats.solved, 1);
+
+  const training = await Promise.all(Array.from({ length: 7 }, () => puzzles('/next?fresh=1')));
+  assert.equal(training.filter((r) => r.status === 200).length, 4);
+  assert.equal(training.filter((r) => r.status === 429).length, 3);
+  const quota = await json(await puzzles('/limits/me'));
+  assert.equal(quota.limits.used, 5);
+  assert.equal(quota.limits.remaining, 0);
+  const active = await json(await puzzles('/next'));
+  assert.ok(active.puzzle);
+  assert.equal(active.limits.used, 5);
+});

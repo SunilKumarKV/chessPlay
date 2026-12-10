@@ -2,6 +2,8 @@ import { Button } from "../../../components/ui";
 
 export default function PuzzleControls({
   disabled,
+  busy,
+  nextLabel = "Next puzzle",
   feedback,
   hint,
   hintState,
@@ -16,16 +18,16 @@ export default function PuzzleControls({
         <Button
           type="button"
           onClick={onHint}
-          disabled={disabled || hintState.loading}
+          disabled={disabled || hintState.loading || remaining === 0}
           variant="secondary"
         >
           {hintState.loading ? "Hint..." : `Hint (${remaining} left)`}
         </Button>
-        <Button type="button" onClick={onReset} variant="secondary">
+        <Button type="button" onClick={onReset} disabled={busy} variant="secondary">
           Reset
         </Button>
-        <Button type="button" onClick={onNext}>
-          Next Puzzle
+        <Button type="button" onClick={onNext} disabled={busy}>
+          {nextLabel}
         </Button>
       </div>
 

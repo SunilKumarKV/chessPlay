@@ -41,7 +41,7 @@ Experience ChessPlay live at: **[chessplay](https://getchessplay.vercel.app)**
 ## Features
 - **Real-Time Matches**: Socket.IO synchronization of board vectors, move validations, and timers.
 - **Stockfish AI Integration**: Play vs AI with multiple difficulty levels (Easy, Medium, Hard).
-- **Lichess Puzzle Pipeline**: Daily imported CC0 puzzles with hints, solutions, and success tracking.
+- **Lichess Puzzle Pipeline**: CC0 training puzzles with saved progress, hints, and completion tracking. Daily Puzzle selects one shared puzzle per difficulty for each UTC day. Daily quotas reset at the same boundary, and replaying a solved puzzle preserves its original completion credit.
 - **Monetization Engine**: Free, Pro, and Premium tiers integrated with Razorpay.
 - **Referral Campaigns**: Share unique invite codes and earn premium days automatically.
 - **Analytics & Admin**: Full back-office dashboard tracking revenue metrics, active users, and conversions.

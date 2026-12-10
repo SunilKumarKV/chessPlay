@@ -7,7 +7,7 @@ const DIFFICULTIES = [
   { id: "master", label: "Master", copy: "Deep focus", premium: true },
 ];
 
-export default function PuzzleDifficultyTabs({ value, limits, onChange }) {
+export default function PuzzleDifficultyTabs({ value, limits, disabled, onChange }) {
   const premium = Boolean(limits?.isPremium);
   return (
     <section className="grid gap-3 md:grid-cols-4" aria-label="Puzzle training level">
@@ -18,6 +18,7 @@ export default function PuzzleDifficultyTabs({ value, limits, onChange }) {
             as="button"
             key={difficulty.id}
             type="button"
+            disabled={disabled}
             onClick={() => onChange(difficulty.id)}
             interactive
             className={`text-left ${
