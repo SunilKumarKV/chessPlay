@@ -390,11 +390,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (authChecked && currentPage === "verify-email" && user?.emailVerified) {
+    if (authChecked && currentPage === "verify-email" && user && !user.emailVerificationRequired) {
       navigateToAppPage(consumeAuthRedirect(), setCurrentPage, true);
     }
     if (authChecked && user && AUTH_PAGES.has(currentPage)) {
-      navigateToAppPage(user?.emailVerified === false ? "verify-email" : consumeAuthRedirect(), setCurrentPage, true);
+      navigateToAppPage(user?.emailVerificationRequired === true ? "verify-email" : consumeAuthRedirect(), setCurrentPage, true);
     }
     if (authChecked && user && currentPage === "home") {
       navigateToAppPage("dashboard", setCurrentPage, true);
@@ -413,7 +413,7 @@ export default function App() {
     clearLogoutNavigationGuard();
     localStorage.removeItem("guestMode");
     setUser(userData);
-    navigateToAppPage(userData?.emailVerified === false ? "verify-email" : consumeAuthRedirect(), setCurrentPage, true);
+    navigateToAppPage(userData?.emailVerificationRequired === true ? "verify-email" : consumeAuthRedirect(), setCurrentPage, true);
     notifyUserChanged();
   };
 
@@ -659,13 +659,13 @@ export default function App() {
     );
   }
 
-  if (user?.emailVerified === false && !isGuestUser(user)) {
+  if (user?.emailVerificationRequired === true && !isGuestUser(user)) {
     return (
       <RouteFrame>
         <VerifyEmailPage
           user={user}
           onVerified={(nextUser) => {
-            const verifiedUser = nextUser || { ...user, emailVerified: true };
+            const verifiedUser = nextUser || { ...user, emailVerified: true, emailVerificationRequired: false };
             localStorage.setItem("user", JSON.stringify(verifiedUser));
             setUser(verifiedUser);
             notifyUserChanged();

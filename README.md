@@ -103,6 +103,10 @@ RAZORPAY_KEY_ID="rzp_test_your_key_id"
 RAZORPAY_KEY_SECRET="your_key_secret"
 ```
 
+### Email verification and recovery
+
+Set `EMAIL_OTP_ENABLED=true` on the backend and `VITE_EMAIL_OTP_ENABLED=true` on the frontend to enable email codes. Leave both flags off in production until the configured SMTP or Resend sender has passed verification and password-reset inbox tests. With the flags off, users can register and sign in, and the recovery screen directs them to support. Use `EMAIL_MOCK_MODE=true` for tests only.
+
 ### Running Development Server
 Install dependencies and spin up both frontend and backend concurrently:
 ```bash

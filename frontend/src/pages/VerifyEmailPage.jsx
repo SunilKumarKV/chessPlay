@@ -12,8 +12,6 @@ import { Button } from "../components/ui";
 import { apiClient } from "../services/apiClient";
 
 const RESEND_SECONDS = 60;
-const EMAIL_OTP_ENABLED = import.meta.env.VITE_EMAIL_OTP_ENABLED === "true";
-
 export default function VerifyEmailPage({ user, onVerified, onLogout }) {
   const [otp, setOtp] = useState("");
   const [status, setStatus] = useState("");
@@ -21,47 +19,12 @@ export default function VerifyEmailPage({ user, onVerified, onLogout }) {
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
   const [resendIn, setResendIn] = useState(0);
-  const [backendRequiresOtp, setBackendRequiresOtp] = useState(false);
 
   useEffect(() => {
     if (!resendIn) return undefined;
     const timer = window.setTimeout(() => setResendIn((value) => Math.max(value - 1, 0)), 1000);
     return () => window.clearTimeout(timer);
   }, [resendIn]);
-
-  useEffect(() => {
-    if (EMAIL_OTP_ENABLED) return;
-    let cancelled = false;
-
-    async function syncVerificationState() {
-      try {
-        const session = await apiClient("/api/auth/session", { skipAuthRefresh: true });
-        if (cancelled) return;
-        if (session.user?.emailVerified !== false) {
-          onVerified?.(session.user || { ...user, emailVerified: true });
-          return;
-        }
-        setBackendRequiresOtp(true);
-        setStatus("Email verification is required for this account. Request a fresh code to continue.");
-        setStatusTone("error");
-      } catch {
-        if (!cancelled) {
-          setBackendRequiresOtp(true);
-          setStatus("We could not confirm your verification state. Please try again or log out.");
-          setStatusTone("error");
-        }
-      }
-    }
-
-    syncVerificationState();
-    return () => {
-      cancelled = true;
-    };
-  }, [onVerified, user]);
-
-  if (!EMAIL_OTP_ENABLED && !backendRequiresOtp) {
-    return null;
-  }
 
   const verify = async (event) => {
     event.preventDefault();

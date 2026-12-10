@@ -6,8 +6,8 @@ import User from "../models/User";
 import Referral from "../models/Referral";
 import SecurityEvent from "../models/SecurityEvent";
 import { storeAvatar, safeExternalImageUrl } from "../utils/avatarStorage";
-import { authUserPayload, clearSessionCookies, getCookie as getSecureCookie, getJwtSecret, getRequestAccessToken, hashToken, issueSession as issueSecureSession, randomToken, sanitizeText, signAccessToken, validateProductionEmail as validateSecureEmail, validateStrongPassword, } from "../utils/security";
-import { sendSecurityEmail } from "../utils/email";
+import { authUserPayload, clearSessionCookies, getCookie as getSecureCookie, getJwtSecret, getRequestAccessToken, hashToken, isEmailOtpEnabled, issueSession as issueSecureSession, randomToken, sanitizeText, signAccessToken, validateProductionEmail as validateSecureEmail, validateStrongPassword, } from "../utils/security";
+import { deliverEmailCode, consumeEmailCode } from "../services/emailOtp";
 import logger from "../utils/safeLogger";
 import auth from "../middleware/auth";
 import { queueEmailEvent } from "../services/emailEventService";
@@ -406,6 +406,7 @@ router.post("/register", authLimiter, async (req, res) => {
     const referralConnected = await connectReferralForNewUser(user, referralCode);
 
     await issueSession(res, user);
+    await sendRegistrationCode(user);
     await recordSecurityEvent(req, { type: "register_success", email: user.email, user: user._id });
     await queueEmailEvent("welcome", { user: user._id, email: user.email, payload: { username: user.username } });
 
@@ -494,6 +495,7 @@ router.post("/mobile/register", authLimiter, async (req, res) => {
     await user.save();
     const referralConnected = await connectReferralForNewUser(user, referralCode);
     const tokens = await issueMobileTokenSet(user);
+    await sendRegistrationCode(user);
 
     await recordSecurityEvent(req, { type: "mobile_register_success", email: user.email, user: user._id });
     await queueEmailEvent("welcome", { user: user._id, email: user.email, payload: { username: user.username } });
@@ -644,6 +646,7 @@ router.post("/google", authLimiter, async (req, res) => {
       return res.status(403).json({ message: "This account is temporarily restricted. Contact support if you believe this is a mistake." });
     }
 
+    user.emailVerified = true;
     user.lastLogin = new Date();
     await user.save();
     await issueSession(res, user);
@@ -778,108 +781,84 @@ router.post("/refresh", async (req, res) => {
   }
 });
 
-// Email verification token creation/resend
+const recoveryMessage = "If the account can receive a reset code, one will be sent.";
+const otpUnavailable = { message: "Email codes are unavailable. Please contact ChessPlay support." };
+
+async function sendRegistrationCode(user) {
+  if (!isEmailOtpEnabled()) return;
+  await deliverEmailCode(user, "email-verification").catch((error) => {
+    logger.error("Registration email could not be sent", error);
+  });
+}
+
 router.post("/resend-verification", authLimiter, auth, async (req, res) => {
+  if (!isEmailOtpEnabled()) return res.status(503).json(otpUnavailable);
   try {
-    const user = await User.findById(req.user.userId).select("+emailVerificationTokenHash");
-    if (!user) return res.status(404).json({ message: "User not found" });
+    const user = await User.findById(req.user.userId);
+    if (!user || user.deletedAt || user.isBanned) return res.status(401).json({ message: "Invalid session" });
     if (user.emailVerified) return res.json({ message: "Email is already verified" });
-
-    const token = randomToken();
-    user.emailVerificationTokenHash = hashToken(token);
-    user.emailVerificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    await user.save();
-
-    const verifyUrl = `${process.env.FRONTEND_ORIGINS?.split(",")[0] || "http://localhost:5173"}/verify-email?token=${token}`;
-    await sendSecurityEmail({
-      to: user.email,
-      subject: "Verify your ChessPlay account",
-      text: `Verify your email: ${verifyUrl}`,
-    });
-
-    res.json({ message: "Verification email sent" });
+    const sent = await deliverEmailCode(user, "email-verification");
+    if (!sent) return res.status(429).json({ message: "Please wait before requesting another code." });
+    return res.json({ message: "Verification code sent." });
   } catch (error) {
-    logger.error("Resend verification error:", error);
-    res.status(500).json({ message: "Server error" });
+    logger.error("Verification email could not be sent", error);
+    return res.status(503).json(otpUnavailable);
   }
 });
 
-router.post("/verify-email", authLimiter, async (req, res) => {
+router.post("/verify-email", authLimiter, auth, async (req, res) => {
+  if (!isEmailOtpEnabled()) return res.status(503).json(otpUnavailable);
   try {
-    const token = String(req.body.token || "");
-    if (!token) return res.status(400).json({ message: "Verification token is required" });
-
-    const user = await User.findOne({
-      emailVerificationTokenHash: hashToken(token),
-      emailVerificationExpires: { $gt: new Date() },
-    }).select("+emailVerificationTokenHash");
-
-    if (!user) return res.status(400).json({ message: "Invalid or expired verification token" });
-
-    user.emailVerified = true;
-    user.emailVerificationTokenHash = null;
-    user.emailVerificationExpires = null;
-    await user.save();
-
-    res.json({ message: "Email verified successfully" });
+    const verified = await consumeEmailCode({
+      userId: req.user.userId,
+      purpose: "email-verification",
+      code: req.body?.otp,
+      sessionVersion: req.user.tokenVersion,
+    });
+    if (!verified) return res.status(400).json({ message: "Invalid or expired verification code. Request a new code." });
+    return res.json({ message: "Email verified successfully" });
   } catch (error) {
-    logger.error("Verify email error:", error);
-    res.status(500).json({ message: "Server error" });
+    logger.error("Verify email error", error);
+    return res.status(500).json({ message: "Unable to verify email" });
   }
 });
 
 router.post("/forgot-password", authLimiter, async (req, res) => {
+  if (!isEmailOtpEnabled()) return res.status(503).json(otpUnavailable);
   try {
-    const email = normalizeEmail(req.body.email);
-    const user = await User.findOne({ email }).select("+passwordResetTokenHash");
-
-    // Avoid leaking account existence.
-    if (!user) return res.json({ message: "If the account exists, a reset email was sent" });
-
-    const token = randomToken();
-    user.passwordResetTokenHash = hashToken(token);
-    user.passwordResetExpires = new Date(Date.now() + 30 * 60 * 1000);
-    await user.save();
-
-    const resetUrl = `${process.env.FRONTEND_ORIGINS?.split(",")[0] || "http://localhost:5173"}/reset-password?token=${token}`;
-    await sendSecurityEmail({
-      to: user.email,
-      subject: "Reset your ChessPlay password",
-      text: `Reset your password: ${resetUrl}`,
-    });
-
-    res.json({ message: "If the account exists, a reset email was sent" });
+    const user = await User.findOne({ email: normalizeEmail(req.body?.email) });
+    if (user && !user.deletedAt && !user.isBanned) {
+      await deliverEmailCode(user, "password-reset");
+    }
   } catch (error) {
-    logger.error("Forgot password error:", error);
-    res.status(500).json({ message: "Server error" });
+    logger.error("Password recovery email could not be sent", error);
   }
+  return res.json({ message: recoveryMessage });
 });
 
 router.post("/reset-password", authLimiter, async (req, res) => {
+  if (!isEmailOtpEnabled()) return res.status(503).json(otpUnavailable);
+  const { email, otp, password } = req.body || {};
+  const invalidCode = { message: "Invalid or expired reset code. Request a new code." };
+  const passwordError = validateStrongPassword(password);
+  if (passwordError) return res.status(400).json({ message: passwordError });
+  if (typeof otp !== "string" || !/^\d{6}$/.test(otp.trim())) return res.status(400).json(invalidCode);
   try {
-    const { token, password } = req.body;
-    const passwordError = validateStrongPassword(password);
-    if (passwordError) return res.status(400).json({ message: passwordError });
-
-    const user = await User.findOne({
-      passwordResetTokenHash: hashToken(token),
-      passwordResetExpires: { $gt: new Date() },
-    }).select("+passwordResetTokenHash");
-
-    if (!user) return res.status(400).json({ message: "Invalid or expired reset token" });
-
-    user.password = password;
-    user.passwordResetTokenHash = null;
-    user.passwordResetExpires = null;
-    user.refreshTokenHash = null;
-    user.tokenVersion = (user.tokenVersion || 0) + 1;
-    await user.save();
-
+    const normalizedEmail = normalizeEmail(email);
+    const user = await User.findOne({ email: normalizedEmail });
+    if (!user || !await consumeEmailCode({
+      userId: user._id,
+      purpose: "password-reset",
+      code: otp,
+      email: normalizedEmail,
+      password,
+    })) return res.status(400).json(invalidCode);
+    req.app.get("disconnectUserSockets")?.(user._id);
     clearSessionCookies(res);
-    res.json({ message: "Password reset successful. Please log in again." });
+    return res.json({ message: "Password reset successful. Please log in again." });
   } catch (error) {
-    logger.error("Reset password error:", error);
-    res.status(500).json({ message: "Server error" });
+    logger.error("Reset password error", error);
+    return res.status(500).json({ message: "Unable to reset password" });
   }
 });
 
