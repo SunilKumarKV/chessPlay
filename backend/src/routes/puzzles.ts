@@ -5,6 +5,7 @@ import rateLimit from "express-rate-limit";
 import jwt from "jsonwebtoken";
 import { isValidId } from "../utils/id";
 import { Chess } from "chess.js";
+import { hasPlanAccess } from "../services/planAccess";
 import Puzzle from "../models/Puzzle";
 import PuzzleAttempt from "../models/PuzzleAttempt";
 import PuzzleDailyUsage from "../models/PuzzleDailyUsage";
@@ -62,6 +63,7 @@ function difficultyFromRating(rating) {
 
 function userPlan(user) {
   if (!user) return "guest";
+  if (!hasPlanAccess(user)) return "free";
   if (user.plan === "pro" || user.supporterPlan === "pro") return "premium_pro";
   if (user.plan === "premium" || user.supporterPlan === "premium") return "premium_pro";
   if (user.plan === "lifetime" || user.supporterPlan === "lifetime" || user.plan === "supporter_yearly" || user.supporterPlan === "supporter_yearly") return "premium_lifetime";
@@ -120,7 +122,7 @@ async function optionalAuth(req, _res, next) {
     const userId = decoded?.userId || decoded?.id;
     if (!userId) return next();
     req.puzzleUser = await User.findById(userId).select(
-      "plan supporterPlan isPremium isSupporter puzzlesSolved puzzleRating highestPuzzleRating",
+      "plan supporterPlan planStatus planExpiresAt supporterExpiresAt isPremium isSupporter puzzlesSolved puzzleRating highestPuzzleRating",
     );
   } catch {
     req.puzzleUser = null;

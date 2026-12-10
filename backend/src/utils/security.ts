@@ -2,6 +2,7 @@
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import validator from "validator";
+import { hasPlanAccess, planExpired } from "../services/planAccess";
 
 const BLOCKED_EMAIL_DOMAINS = new Set([
   'example.com','example.org','example.net','email.com','test.com','mailinator.com','tempmail.com','10minutemail.com','guerrillamail.com','yopmail.com','fakeinbox.com','trashmail.com'
@@ -117,6 +118,7 @@ export function requiresEmailVerification(user) {
 
 function authUserPayload(user) {
   const isAdmin = Boolean(user.isAdmin) || isConfiguredAdminEmail(user.email);
+  const active = hasPlanAccess(user);
   return {
     id: user._id,
     username: user.username,
@@ -127,14 +129,14 @@ function authUserPayload(user) {
     gamesWon: user.gamesWon,
     rating: user.rating,
     avatar: user.avatar || null,
-    plan: user.plan || "free",
-    planStatus: user.planStatus || "active",
+    plan: active ? user.plan || "free" : "free",
+    planStatus: planExpired(user) ? "expired" : user.planStatus || "active",
     planExpiresAt: user.planExpiresAt || null,
-    isSupporter: Boolean(user.isSupporter),
-    isPremium: Boolean(user.isPremium),
-    supporterPlan: user.supporterPlan || "none",
+    isSupporter: active && Boolean(user.isSupporter),
+    isPremium: active && Boolean(user.isPremium),
+    supporterPlan: active ? user.supporterPlan || "none" : "none",
     supporterExpiresAt: user.supporterExpiresAt || null,
-    adsDisabled: Boolean(user.adsDisabled),
+    adsDisabled: active && Boolean(user.adsDisabled),
     isAdmin,
     isGuest: false,
   };

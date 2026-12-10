@@ -211,6 +211,7 @@ function enforceProductionOrigin(req, res, next) {
   const origin = req.headers.origin;
   if (!origin) {
     if (req.path === "/health" || req.path === "/healthz") return next();
+    if (req.method === "POST" && req.path === "/api/payments/webhook") return next();
     return res.status(403).json({ message: "Origin is required" });
   }
 
@@ -368,7 +369,7 @@ app.use(
 app.use(express.json({
   limit: "20kb",
   verify: (req, _res, buffer) => {
-    if (req.originalUrl.startsWith("/api/payments/webhook")) req.rawBody = buffer.toString("utf8");
+    if (req.method === "POST" && req.path === "/api/payments/webhook") req.rawBody = Buffer.from(buffer);
   },
 }));
 app.use(requestKeySanitizer);
