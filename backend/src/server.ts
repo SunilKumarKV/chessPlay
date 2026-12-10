@@ -62,7 +62,7 @@ import jwt from "jsonwebtoken";
 import { checkDatabase } from "./lib/prisma";
 import { getJwtSecret, requiresEmailVerification } from "./utils/security";
 import { isValidMove as validateMove, applyMove, opponent, } from "./chessUtils";
-import { createInitialGameState, isPlayableStatus, toGameResult, } from "./gameState";
+import { createInitialGameState, isPlayableStatus } from "./gameState";
 import authRoutes from "./routes/auth";
 import gameRoutes from "./routes/games";
 import billingRoutes from "./routes/billing";
@@ -87,9 +87,10 @@ import messageRoutes from "./routes/messages";
 import settingsRoutes from "./routes/settings";
 import profileRoutes from "./routes/profile";
 import User from "./models/User";
-import Game from "./models/Game";
+import { createHistoryGame, saveOnlineGame, seatPlayer } from "./repositories/gameHistoryRepository";
+import { setActiveSocketState } from "./activeRooms";
 import Conversation from "./models/Conversation";
-import { updatePlayerStats } from "./utils/elo";
+
 
 function sanitizeRequestObject(value) {
   if (!value || typeof value !== "object") return value;
@@ -285,6 +286,18 @@ io.use(async (socket, next) => {
 
 // Game rooms storage
 const rooms = new Map();
+setActiveSocketState({ rooms });
+const roomWrites = new Map();
+
+function queueRoomWrite(roomId, action) {
+  if (!roomId) return action();
+  const previous = roomWrites.get(roomId) || Promise.resolve();
+  const pending = previous.catch(() => {}).then(action);
+  roomWrites.set(roomId, pending);
+  return pending.finally(() => {
+    if (roomWrites.get(roomId) === pending) roomWrites.delete(roomId);
+  });
+}
 const players = new Map(); // socket.id -> { roomId, color, playerName }
 const spectators = new Map(); // roomId -> Set<socket.id>
 const spectatorRooms = new Map(); // socket.id -> roomId
@@ -427,25 +440,6 @@ function isValidMove(gameState, fromRow, fromCol, toRow, toCol) {
   return validateMove(gameState, fromRow, fromCol, toRow, toCol);
 }
 
-async function updateDrawStats(whiteUserId, blackUserId) {
-  const updates = [];
-  if (whiteUserId) {
-    updates.push(
-      User.findByIdAndUpdate(whiteUserId, {
-        $inc: { gamesPlayed: 1, gamesDrawn: 1 },
-      }),
-    );
-  }
-  if (blackUserId) {
-    updates.push(
-      User.findByIdAndUpdate(blackUserId, {
-        $inc: { gamesPlayed: 1, gamesDrawn: 1 },
-      }),
-    );
-  }
-  await Promise.all(updates);
-}
-
 function getReconnectKey(roomId, color) {
   return `${roomId}:${color}`;
 }
@@ -484,7 +478,7 @@ function getRatingRange(rating) {
 
 function findQueuedOpponent(entry) {
   return matchmakingQueue.find((candidate) => {
-    if (candidate.socketId === entry.socketId) return false;
+    if (candidate.socketId === entry.socketId || candidate.userId === entry.userId) return false;
     const sameMode = !entry.mode || !candidate.mode || entry.mode === "casual" || candidate.mode === "casual" || entry.mode === candidate.mode;
     const sameTime = typeof entry.timeControlIndex !== "number" || typeof candidate.timeControlIndex !== "number" || entry.timeControlIndex === candidate.timeControlIndex;
     const ratingWindow = entry.mode === "advanced" || candidate.mode === "advanced" ? 350 : entry.mode === "beginner" || candidate.mode === "beginner" ? 300 : 200;
@@ -594,19 +588,19 @@ async function createMatchRoom(playerA, playerB) {
   gameState.players.b.userId = blackPlayer.userId;
   gameState.players.b.disconnected = false;
 
-  const game = new Game({
+  const game = await createHistoryGame({
     whitePlayer: whitePlayer.userId,
     blackPlayer: blackPlayer.userId,
     roomId,
+    type: "multiplayer",
   });
-  await game.save();
 
   gameState.matchmaking = {
     mode: whitePlayer.mode || blackPlayer.mode || "casual",
     timeControlIndex: Number.isInteger(whitePlayer.timeControlIndex) ? whitePlayer.timeControlIndex : blackPlayer.timeControlIndex,
   };
 
-  rooms.set(roomId, { ...gameState, gameId: game._id });
+  rooms.set(roomId, { ...gameState, gameId: game.id });
 
   players.set(whiteSocket.id, {
     roomId,
@@ -651,29 +645,24 @@ async function awardAbandonmentWin(roomId, abandonedColor) {
   if (!isPlayableStatus(roomData.status)) return;
 
   const winnerColor = opponent(abandonedColor);
-  const winnerSlot = roomData.players[winnerColor];
   const loserSlot = roomData.players[abandonedColor];
-  const loserId = loserSlot?.userId || null;
+  if (!loserSlot.disconnected || loserSlot.id || !roomData.players[winnerColor].userId) return;
+
+  try {
+    const saved = await saveOnlineGame(roomData.gameId, undefined, {
+      result: winnerColor === "w" ? "white" : "black",
+      status: "abandoned",
+    });
+    if (!saved) return;
+  } catch (error) {
+    console.error("Abandonment update error:", error);
+    return;
+  }
 
   roomData.status = "abandoned";
   roomData.turn = abandonedColor;
-  loserSlot.id = null;
   loserSlot.userId = null;
   loserSlot.disconnected = false;
-
-  try {
-    await Game.findByIdAndUpdate(roomData.gameId, {
-      result: winnerColor === "w" ? "white" : "black",
-      winner: winnerSlot?.userId || null,
-      endTime: new Date(),
-    });
-
-    if (winnerSlot?.userId) {
-      await updatePlayerStats(winnerSlot.userId, loserId);
-    }
-  } catch (error) {
-    console.error("Abandonment update error:", error);
-  }
 
   io.to(roomId).emit("playerAbandoned", {
     color: abandonedColor,
@@ -684,7 +673,6 @@ async function awardAbandonmentWin(roomId, abandonedColor) {
 app.set("disconnectUserSockets", (userId) => io.in(`user:${userId}`).disconnectSockets(true));
 
 io.on("connection", (socket) => {
-  socket.join(`user:${socket.user._id}`);
   console.log(`Player connected: ${socket.id}`);
 
   socket.join(`user:${socket.user._id}`);
@@ -751,6 +739,15 @@ io.on("connection", (socket) => {
     socket.emit("queueLeft", { queueSize: matchmakingQueue.length });
   });
 
+  const onRoomWrite = (event, action) => {
+    onSafe(event, (...args) => {
+      const roomId = players.get(socket.id)?.roomId;
+      return queueRoomWrite(roomId, () => {
+        if (roomId === players.get(socket.id)?.roomId) return action(...args);
+      });
+    });
+  };
+
   // Create a new room
   onSafe("createRoom", async (data) => {
     try {
@@ -766,13 +763,13 @@ io.on("connection", (socket) => {
       gameState.players.w.disconnected = false;
 
       // Create game document
-      const game = new Game({
+      const game = await createHistoryGame({
         whitePlayer: socket.user._id,
         roomId,
+        type: "multiplayer",
       });
-      await game.save();
 
-      rooms.set(roomId, { ...gameState, gameId: game._id });
+      rooms.set(roomId, { ...gameState, gameId: game.id });
       players.set(socket.id, {
         roomId,
         color: "w",
@@ -830,16 +827,16 @@ io.on("connection", (socket) => {
         color = "w";
       }
 
+      if (!await seatPlayer(roomData.gameId, color, socket.user._id)) {
+        socket.emit("serverError", { message: "Room is full or game has ended" });
+        return;
+      }
+
       gameState.players[color].id = socket.id;
       gameState.players[color].name = playerName;
       gameState.players[color].userId = socket.user._id;
       gameState.players[color].disconnected = false;
       clearReconnectTimer(normalizedRoomId, color);
-
-      // Update game document
-      await Game.findByIdAndUpdate(roomData.gameId, {
-        blackPlayer: socket.user._id,
-      });
 
       players.set(socket.id, {
         roomId: normalizedRoomId,
@@ -986,7 +983,7 @@ io.on("connection", (socket) => {
   });
 
   // Handle move
-  onSafe("makeMove", async (data) => {
+  onRoomWrite("makeMove", async (data) => {
     try {
       const { fromRow, fromCol, toRow, toCol, promotion } = data;
       if (![fromRow, fromCol, toRow, toCol].every((value) => Number.isInteger(value) && value >= 0 && value <= 7)) {
@@ -1029,55 +1026,38 @@ io.on("connection", (socket) => {
         return;
       }
 
-      // Apply move with full rule support
-      const color = player.color;
-      applyMove(gameState, fromRow, fromCol, toRow, toCol, promotion);
-
-      // Record move in database
-      const piece = gameState.board[toRow][toCol];
-      let gameUpdate = {
-        $push: {
-          moves: {
-            from: `${String.fromCharCode(97 + fromCol)}${8 - fromRow}`,
-            to: `${String.fromCharCode(97 + toCol)}${8 - toRow}`,
-            piece: piece,
-          },
-        },
-      };
-
-      if (gameState.status === "checkmate") {
-        const winnerColor = color;
-        const loserColor = gameState.turn;
-        const winnerId = player.userId;
-        const loserId = gameState.players[loserColor]?.userId || null;
-
-        gameUpdate = {
-          ...gameUpdate,
-          result: winnerColor === "w" ? "white" : "black",
-          winner: winnerId,
-          endTime: new Date(),
-        };
-
-        await updatePlayerStats(winnerId, loserId);
-      } else if (
-        gameState.status === "stalemate" ||
-        gameState.status === "draw-50move" ||
-        gameState.status === "draw-repetition"
-      ) {
-        gameUpdate = {
-          ...gameUpdate,
-          result: "draw",
-          winner: null,
-          endTime: new Date(),
-        };
-        try {
-          await updateDrawStats(gameState.players.w.userId, gameState.players.b.userId);
-        } catch (statsError) {
-          console.error("Draw stats update error:", statsError);
-        }
+      if (!gameState.players.w.userId || !gameState.players.b.userId) {
+        socket.emit("serverError", { message: "Wait for another player to join" });
+        return;
       }
 
-      await Game.findByIdAndUpdate(roomData.gameId, gameUpdate);
+      const nextState = {
+        ...structuredClone(gameState),
+        players: gameState.players,
+        chatHistory: gameState.chatHistory,
+      };
+      const piece = gameState.board[fromRow][fromCol];
+      applyMove(nextState, fromRow, fromCol, toRow, toCol, promotion);
+      const move = {
+        from: `${String.fromCharCode(97 + fromCol)}${8 - fromRow}`,
+        to: `${String.fromCharCode(97 + toCol)}${8 - toRow}`,
+        piece,
+        timestamp: new Date().toISOString(),
+      };
+      if (piece?.[1] === "P" && (toRow === 0 || toRow === 7)) {
+        move.promotion = String(promotion || "q").toLowerCase();
+      }
+
+      let result;
+      if (nextState.status === "checkmate") result = player.color === "w" ? "white" : "black";
+      if (["stalemate", "draw-50move", "draw-repetition"].includes(nextState.status)) result = "draw";
+
+      const saved = await saveOnlineGame(roomData.gameId, move, result && { result, status: nextState.status });
+      if (!saved) {
+        socket.emit("serverError", { message: "Game is over" });
+        return;
+      }
+      Object.assign(gameState, nextState, { drawOfferFrom: null });
 
       // Broadcast move to all players in room
       io.to(player.roomId).emit("moveMade", {
@@ -1094,28 +1074,34 @@ io.on("connection", (socket) => {
     }
   });
 
-  onSafe("drawOffer", () => {
+  onRoomWrite("drawOffer", () => {
     const player = players.get(socket.id);
     if (!player) {
       socket.emit("serverError", { message: "Not in a room" });
       return;
     }
 
+    const room = rooms.get(player.roomId);
+    if (!room || !isPlayableStatus(room.status) || !room.players[opponent(player.color)].userId) return;
+    room.drawOfferFrom = player.color;
     socket.to(player.roomId).emit("drawOffer", {
       fromColor: player.color,
       fromName: player.playerName,
     });
   });
 
-  onSafe("drawDeclined", () => {
+  onRoomWrite("drawDeclined", () => {
     const player = players.get(socket.id);
     if (!player) {
       return;
     }
+    const room = rooms.get(player.roomId);
+    if (room?.drawOfferFrom !== opponent(player.color)) return;
+    room.drawOfferFrom = null;
     socket.to(player.roomId).emit("drawDeclined");
   });
 
-  onSafe("drawAccepted", async () => {
+  onRoomWrite("drawAccepted", async () => {
     try {
       const player = players.get(socket.id);
       if (!player) {
@@ -1129,18 +1115,10 @@ io.on("connection", (socket) => {
         return;
       }
 
+      if (!isPlayableStatus(roomData.status) || roomData.drawOfferFrom !== opponent(player.color)) return;
+      if (!await saveOnlineGame(roomData.gameId, undefined, { result: "draw", status: "draw" })) return;
       roomData.status = "draw";
-      await Game.findByIdAndUpdate(roomData.gameId, {
-        result: "draw",
-        winner: null,
-        endTime: new Date(),
-      });
-
-      try {
-        await updateDrawStats(roomData.players.w.userId, roomData.players.b.userId);
-      } catch (statsError) {
-        console.error("Draw stats update error:", statsError);
-      }
+      roomData.drawOfferFrom = null;
 
       io.to(player.roomId).emit("drawAccepted", {
         gameState: roomData,
@@ -1151,7 +1129,7 @@ io.on("connection", (socket) => {
     }
   });
 
-  onSafe("resign", async () => {
+  onRoomWrite("resign", async () => {
     const player = players.get(socket.id);
     if (!player) {
       socket.emit("serverError", { message: "Not in a room" });
@@ -1164,22 +1142,11 @@ io.on("connection", (socket) => {
     }
 
     const winnerColor = opponent(player.color);
-    const winnerSlot = roomData.players[winnerColor];
+    if (!await saveOnlineGame(roomData.gameId, undefined, {
+      result: winnerColor === "w" ? "white" : "black",
+      status: "resigned",
+    })) return;
     roomData.status = "resigned";
-
-    try {
-      await Game.findByIdAndUpdate(roomData.gameId, {
-        result: winnerColor === "w" ? "white" : "black",
-        winner: winnerSlot?.userId || null,
-        endTime: new Date(),
-      });
-
-      if (winnerSlot?.userId) {
-        await updatePlayerStats(winnerSlot.userId, player.userId);
-      }
-    } catch (error) {
-      console.error("Resignation update error:", error);
-    }
 
     io.to(player.roomId).emit("playerResigned", {
       color: player.color,
@@ -1201,39 +1168,23 @@ io.on("connection", (socket) => {
       const opponentColor = opponent(leavingColor);
       const leavingSlot = gameState.players[leavingColor];
       const opponentSlot = gameState.players[opponentColor];
-      const leavingUserId = leavingSlot.userId;
       const opponentUserId = opponentSlot?.userId;
 
+      if (opponentUserId && isPlayableStatus(gameState.status)) {
+        const saved = await saveOnlineGame(roomData.gameId, undefined, {
+          result: opponentColor === "w" ? "white" : "black",
+          status: "abandoned",
+        });
+        if (saved) {
+          gameState.status = "abandoned";
+          io.to(player.roomId).emit("playerAbandoned", { winnerColor: opponentColor, gameState });
+        }
+      }
+
       leavingSlot.id = null;
+      leavingSlot.userId = null;
       leavingSlot.disconnected = false;
       leavingSlot.name = leavingColor === "w" ? "Player 1" : "Player 2";
-
-      if (
-        opponentUserId &&
-        isPlayableStatus(gameState.status)
-      ) {
-        gameState.status = "abandoned";
-
-        try {
-          await Game.findByIdAndUpdate(roomData.gameId, {
-            result: opponentColor === "w" ? "white" : "black",
-            winner: opponentUserId,
-            endTime: new Date(),
-          });
-
-          await updatePlayerStats(opponentUserId, leavingUserId);
-        } catch (error) {
-          console.error("Abandonment save error:", error);
-        }
-
-        io.to(player.roomId).emit("playerAbandoned", {
-          winnerColor: opponentColor,
-          gameState,
-        });
-
-        players.delete(socket.id);
-        return;
-      }
 
       // If both players are gone, save the game as ended
       if (!gameState.players.w.userId && !gameState.players.b.userId) {
@@ -1252,10 +1203,6 @@ io.on("connection", (socket) => {
             spectators.delete(player.roomId);
           }
 
-          await Game.findByIdAndUpdate(roomData.gameId, {
-            result: toGameResult(gameState.status),
-            endTime: new Date(),
-          });
           rooms.delete(player.roomId);
         } catch (error) {
           console.error("Save game error:", error);
@@ -1306,17 +1253,17 @@ io.on("connection", (socket) => {
         return;
       }
 
-      await awardAbandonmentWin(player.roomId, player.color);
+      await queueRoomWrite(player.roomId, () => awardAbandonmentWin(player.roomId, player.color));
     }, RECONNECTION_GRACE_MS);
 
     reconnectionTimers.set(getReconnectKey(player.roomId, player.color), timer);
   };
 
-  onSafe("leaveRoom", async () => {
+  onRoomWrite("leaveRoom", async () => {
     const player = players.get(socket.id);
     if (player) {
-      socket.leave(player.roomId);
       await cleanupPlayer(socket, true);
+      socket.leave(player.roomId);
       socket.emit("leftRoom");
       return;
     }

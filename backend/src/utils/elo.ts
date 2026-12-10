@@ -1,11 +1,12 @@
 // @ts-nocheck
-import User from "../models/User";
+import { prisma } from "../config/prisma";
+import { findUserById, incrementUserStats, updateUserRating } from "../repositories/userRepository";
 
-function expectedScore(ratingA, ratingB) {
+function expectedScore(ratingA: number, ratingB: number) {
   return 1 / (1 + 10 ** ((ratingB - ratingA) / 400));
 }
 
-function computeRating(oldRating, expected, score, k = 32) {
+function computeRating(oldRating: number, expected: number, score: number, k = 32) {
   return Math.round(oldRating + k * (score - expected));
 }
 

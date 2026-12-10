@@ -1,8 +1,7 @@
 import { useMemo, useState } from "react";
 import Board from "./Board";
 import GoldButton from "../../../components/GoldButton";
-import { applyMove } from "../utils/applyMove";
-import { INITIAL_BOARD, INITIAL_CASTLING } from "../constants/board";
+import { Chess } from "chess.js";
 
 function parseSquare(square) {
   const file = square?.[0];
@@ -15,37 +14,50 @@ function parseSquare(square) {
 export default function GameReplay({ game, onClose }) {
   const [currentStep, setCurrentStep] = useState(0);
 
-  const positions = useMemo(() => {
-    const boards = [INITIAL_BOARD.map((row) => [...row])];
-    let castling = {
-      w: { ...INITIAL_CASTLING.w },
-      b: { ...INITIAL_CASTLING.b },
-    };
-
-    for (const move of game.moves || []) {
-      const from = parseSquare(move.from);
-      const to = parseSquare(move.to);
-      const promotion = move.promotion || "Q";
-      const { newBoard, newCastling } = applyMove(
-        boards[boards.length - 1],
-        from,
-        to,
-        castling,
-        promotion,
-      );
-      boards.push(newBoard);
-      castling = newCastling;
+  const { positions, moves } = useMemo(() => {
+    const engine = new Chess();
+    const toBoard = () => engine.board().map((row) => row.map((piece) => (
+      piece ? piece.color + piece.type.toUpperCase() : null
+    )));
+    let storedMoves = game.moves || [];
+    if (!storedMoves.length && game.pgn) {
+      try {
+        const pgn = new Chess();
+        pgn.loadPgn(game.pgn);
+        storedMoves = pgn.history({ verbose: true });
+        if (storedMoves.length) engine.load(storedMoves[0].before);
+      } catch {
+        storedMoves = [];
+      }
     }
+    const boards = [toBoard()];
+    const played = [];
+    const squareName = (square) => Array.isArray(square)
+      ? `${String.fromCharCode(97 + square[1])}${8 - square[0]}`
+      : square;
 
-    return boards;
-  }, [game.moves]);
+    for (const move of storedMoves) {
+      if (!move) break;
+      try {
+        const from = squareName(move.from);
+        const to = squareName(move.to);
+        const isPromotion = Boolean(from) && engine.get(from)?.type === "p" && /[18]$/.test(to);
+        const legacyPromotion = /^[wb][qrbn]$/i.test(move.piece) ? move.piece[1] : "q";
+        const step = typeof move === "string" ? engine.move(move) : engine.move({
+          from, to, promotion: isPromotion ? String(move.promotion || legacyPromotion).toLowerCase() : undefined,
+        });
+        played.push({ ...step, piece: step.color + step.piece.toUpperCase() });
+        boards.push(toBoard());
+      } catch {
+        break;
+      }
+    }
+    return { positions: boards, moves: played };
+  }, [game.moves, game.pgn]);
 
-  const currentBoard = positions[Math.min(currentStep, positions.length - 1)];
-
-  const lastMove = useMemo(() => {
-    if (currentStep === 0) return null;
-    return game.moves?.[currentStep - 1] ?? null;
-  }, [currentStep, game.moves]);
+  const step = Math.min(currentStep, moves.length);
+  const currentBoard = positions[step];
+  const lastMove = moves[step - 1];
 
   const isLastMove = (row, col) => {
     if (!lastMove) return false;
@@ -78,7 +90,7 @@ export default function GameReplay({ game, onClose }) {
         <div>
           <h1 className="text-3xl font-black tracking-widest">Replay Game</h1>
           <p className="text-sm opacity-70 mt-2">
-            {resultLabel} • {game.moves?.length ?? 0} moves •{" "}
+            {resultLabel} • {moves.length} moves •{" "}
             {new Date(game.endTime).toLocaleString()}
           </p>
         </div>
@@ -92,12 +104,12 @@ export default function GameReplay({ game, onClose }) {
           <div className="mb-4 grid gap-3 sm:grid-cols-2">
             <div className="rounded-2xl bg-white/5 p-3">
               <div className="text-xs uppercase opacity-60">Step</div>
-              <div className="mt-2 text-2xl font-semibold">{currentStep}</div>
+              <div className="mt-2 text-2xl font-semibold">{step}</div>
             </div>
             <div className="rounded-2xl bg-white/5 p-3">
               <div className="text-xs uppercase opacity-60">Total moves</div>
               <div className="mt-2 text-2xl font-semibold">
-                {game.moves?.length ?? 0}
+                {moves.length}
               </div>
             </div>
           </div>
@@ -115,19 +127,19 @@ export default function GameReplay({ game, onClose }) {
             <GoldButton onClick={() => setCurrentStep(0)}>First</GoldButton>
             <GoldButton
               onClick={() => setCurrentStep((s) => Math.max(0, s - 1))}
-              disabled={currentStep === 0}
+              disabled={step === 0}
             >
               Prev
             </GoldButton>
             <GoldButton
               onClick={() =>
-                setCurrentStep((s) => Math.min(game.moves?.length ?? 0, s + 1))
+                setCurrentStep((s) => Math.min(moves.length, s + 1))
               }
-              disabled={currentStep === (game.moves?.length ?? 0)}
+              disabled={step === moves.length}
             >
               Next
             </GoldButton>
-            <GoldButton onClick={() => setCurrentStep(game.moves?.length ?? 0)}>
+            <GoldButton onClick={() => setCurrentStep(moves.length)}>
               Last
             </GoldButton>
           </div>
@@ -136,9 +148,9 @@ export default function GameReplay({ game, onClose }) {
         <div className="rounded-3xl bg-white/5 border border-white/10 p-4 overflow-hidden">
           <h2 className="text-xl font-semibold mb-3">Move List</h2>
           <div className="space-y-2 max-h-[56vh] overflow-y-auto">
-            {(game.moves || []).map((move, index) => {
+            {moves.map((move, index) => {
               const label = `${index + 1}. ${move.piece ?? "?"} ${move.from} → ${move.to}`;
-              const active = index + 1 === currentStep;
+              const active = index + 1 === step;
               return (
                 <button
                   key={`${move.from}-${move.to}-${index}`}

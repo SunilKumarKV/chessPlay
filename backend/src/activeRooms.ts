@@ -20,9 +20,11 @@ const TERMINAL_STATUSES = new Set([
   'draw-repetition',
 ]);
 
-let activeSocketState: SocketState | null = null;
+type RoomState = Pick<SocketState, "rooms">;
 
-export function setActiveSocketState(state: SocketState): void {
+let activeSocketState: RoomState | null = null;
+
+export function setActiveSocketState(state: RoomState): void {
   activeSocketState = state;
 }
 
@@ -36,7 +38,7 @@ export function findActiveRoomForUserId(userId: string): ActiveRoomResponse | nu
     if (!color) continue;
 
     const status = String(roomData?.status || '').toLowerCase();
-    if (TERMINAL_STATUSES.has(status)) return null;
+    if (TERMINAL_STATUSES.has(status)) continue;
 
     return {
       roomId,
