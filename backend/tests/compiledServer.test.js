@@ -87,8 +87,8 @@ test('compiled Render server enforces production origins with NODE_ENV set to de
   await assertOriginBoundary(await startServer(t, { NODE_ENV: 'development', RENDER: 'true' }));
 });
 
-function request(baseURL, path, { body, cookie, token, method } = {}) {
-  return fetch(`${baseURL}/api/auth${path}`, {
+function request(baseURL, path, { body, cookie, token, method, prefix = '/api/auth' } = {}) {
+  return fetch(`${baseURL}${prefix}${path}`, {
     method: method || (body ? 'POST' : 'GET'),
     headers: {
       origin: frontendOrigin,
@@ -164,4 +164,120 @@ test('verification and recovery consume codes once and revoke the old session', 
   assert.equal((await refresh()).status, 401);
   assert.equal((await request(baseURL, '/profile', { token })).status, 401);
   assert.equal((await request(baseURL, '/login', { body: { ...credentials, password } })).status, 200);
+});
+
+test('two players finish a match with one result, replayable moves and one rating change each', async (t) => {
+  const baseURL = await startServer(t, { EMAIL_OTP_ENABLED: 'false' });
+  const { io } = require('../../frontend/node_modules/socket.io-client');
+  const { prisma } = require('../dist/lib/prisma');
+  const { createHistoryGame, saveOnlineGame } = require('../dist/repositories/gameHistoryRepository');
+  const registered = await Promise.all([account(), account()].map(async (credentials) => {
+    const response = await request(baseURL, '/register', { body: credentials });
+    assert.equal(response.status, 201);
+    return response.json();
+  }));
+  const [white, black] = registered;
+
+  function socketEvent(socket, event) {
+    return once(socket, event, { signal: AbortSignal.timeout(5000) }).then(([payload]) => payload);
+  }
+
+  const sockets = registered.map(({ socketToken }) => io(baseURL, {
+    autoConnect: false,
+    auth: { accessToken: socketToken },
+    extraHeaders: { Origin: frontendOrigin },
+    transports: ['websocket'],
+  }));
+  t.after(() => sockets.forEach((socket) => socket.disconnect()));
+  const [whiteSocket, blackSocket] = sockets;
+  await Promise.all(sockets.map((socket) => {
+    const connected = socketEvent(socket, 'connect');
+    socket.connect();
+    return connected;
+  }));
+
+  const created = socketEvent(whiteSocket, 'roomCreated');
+  whiteSocket.emit('createRoom', { playerName: white.user.username });
+  const { roomId } = await created;
+  const joined = socketEvent(blackSocket, 'joinedRoom');
+  blackSocket.emit('joinRoom', { roomId, playerName: black.user.username });
+  await joined;
+  const activeRoom = await request(baseURL, '/active-room', { token: white.socketToken, prefix: '/api/games' });
+  const active = (await activeRoom.json()).activeRoom;
+  assert.equal(active.roomId, roomId);
+  const gameId = active.gameState.gameId;
+
+  const play = async (socket, fromRow, fromCol, toRow, toCol) => {
+    const moved = sockets.map((playerSocket) => socketEvent(playerSocket, 'moveMade'));
+    socket.emit('makeMove', { fromRow, fromCol, toRow, toCol });
+    return (await Promise.all(moved))[0];
+  };
+  await play(whiteSocket, 6, 5, 5, 5); // f3
+  await play(blackSocket, 1, 4, 3, 4); // e5
+  await play(whiteSocket, 6, 6, 4, 6); // g4
+  const finish = await play(blackSocket, 0, 3, 4, 7); // Qh4#
+  assert.equal(finish.gameState.status, 'checkmate');
+  assert.deepEqual(await Promise.all([
+    saveOnlineGame(gameId, undefined, { result: 'white', status: 'resigned' }),
+    saveOnlineGame(gameId, undefined, { result: 'draw', status: 'draw' }),
+  ]), [false, false]);
+
+  async function gameRequest(path, token) {
+    const response = await request(baseURL, path, { token, prefix: '/api/games' });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  for (const player of registered) {
+    const history = await gameRequest('/history', player.socketToken);
+    assert.equal(history.pagination.total, 1);
+    assert.equal(history.games[0].id, gameId);
+    assert.equal(history.games[0].winner.id, black.user.id);
+    assert.deepEqual(history.games[0].moves.map((move) => move.to), ['f3', 'e5', 'g4', 'h4']);
+  }
+  const game = await gameRequest(`/${gameId}`, white.socketToken);
+  assert.equal(game.game.result, 'black');
+  for (const [player, rating, counter] of [[white, 1184, 'losses'], [black, 1216, 'wins']]) {
+    const { leaderboard } = await gameRequest(`/leaderboard?search=${player.user.username}`, player.socketToken);
+    assert.equal(leaderboard.length, 1);
+    assert.equal(leaderboard[0].rating, rating);
+    assert.equal(leaderboard[0].gamesPlayed, 1);
+    assert.equal(leaderboard[0][counter], 1);
+  }
+
+  // A migrated Game can still be found via its original user and game identifiers.
+  const legacyUser = await prisma.user.create({
+    data: { mongoUserId: white.user.id, username: white.user.username, email: white.user.email },
+  });
+  const legacy = await prisma.game.create({
+    data: { whitePlayerId: legacyUser.id, result: 'DRAW', status: 'COMPLETED', endedAt: new Date() },
+  });
+  t.after(async () => {
+    await prisma.game.delete({ where: { id: legacy.id } });
+    await prisma.user.delete({ where: { id: legacyUser.id } });
+    await prisma.documentRecord.deleteMany({ where: { id: { in: [gameId, white.user.id, black.user.id] } } });
+  });
+  const combined = await gameRequest('/history', white.socketToken);
+  assert.deepEqual(new Set(combined.games.map(({ id }) => id)), new Set([legacy.id, gameId]));
+  assert.equal((await gameRequest(`/${legacy.id}`, white.socketToken)).game.result, 'draw');
+
+  const local = await request(baseURL, '/record', {
+    token: white.socketToken,
+    prefix: '/api/games',
+    body: { playerColor: 'w', result: 'white', aiOpponent: true, aiDifficulty: 8, moves: [{ from: 'e2', to: 'e4' }] },
+  });
+  assert.equal(local.status, 201);
+  const localGame = (await local.json()).game;
+  assert.equal(localGame.aiOpponent, true);
+  t.after(() => prisma.documentRecord.delete({ where: { id: localGame.id } }));
+  const { leaderboard } = await gameRequest(`/leaderboard?search=${white.user.username}`, white.socketToken);
+  assert.equal(leaderboard[0].rating, 1184);
+  assert.equal(leaderboard[0].gamesPlayed, 1);
+
+  const draw = await createHistoryGame({ whitePlayer: white.user.id, blackPlayer: black.user.id });
+  t.after(() => prisma.documentRecord.delete({ where: { id: draw.id } }));
+  const finalizeDraw = () => saveOnlineGame(draw.id, undefined, { result: 'draw', status: 'draw' });
+  assert.deepEqual((await Promise.all([finalizeDraw(), finalizeDraw()])).sort(), [false, true]);
+  const afterDraw = await gameRequest(`/leaderboard?search=${white.user.username}`, white.socketToken);
+  assert.equal(afterDraw.leaderboard[0].gamesPlayed, 2);
+  assert.equal(afterDraw.leaderboard[0].draws, 1);
 });

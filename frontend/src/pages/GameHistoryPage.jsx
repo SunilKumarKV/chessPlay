@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge, Button, Card, EmptyState, LoadingState } from "../components/ui";
-import { BACKEND_URL } from "../config/runtime";
+import { apiClient } from "../services/apiClient";
 import GameReplay from "../features/chess/components/GameReplay";
 
 function normalizeGames(payload) {
@@ -57,7 +57,11 @@ function getResultLabel(game, userId) {
   const winnerId = String(game?.winner?._id || game?.winner?.id || game?.winner || "");
   if (winnerId && winnerId === userId) return "Win";
   if (winnerId) return "Loss";
-  if (result === "white" || result === "black") return "Outcome";
+  if (result === "white" || result === "black") {
+    const participant = [game?.whitePlayerId, game?.blackPlayerId].includes(userId);
+    if (participant) return "Loss";
+    return "Outcome";
+  }
   if (result === "completed") return "Completed";
   return "Completed";
 }
@@ -127,11 +131,7 @@ export default function GameHistory({ onBack, onNavigate }) {
     setLoading(true);
     setError("");
     try {
-      const response = await fetch(`${BACKEND_URL}/api/games/history?limit=50`, {
-        credentials: "include",
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.message || "Unable to load game history.");
+      const data = await apiClient("/api/games/history?limit=50");
       setGames(normalizeGames(data));
     } catch (err) {
       setError(err.message || "Unable to load game history.");

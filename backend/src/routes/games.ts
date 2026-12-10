@@ -1,6 +1,9 @@
 // @ts-nocheck
 import express from "express";
-import Game from "../models/Game";
+import { Chess } from "chess.js";
+import { prisma } from "../config/prisma";
+import { findActiveRoomForUserId } from "../activeRooms";
+import { createHistoryGame, listGameHistory, playerId, readHistoryGame } from "../repositories/gameHistoryRepository";
 import User from "../models/User";
 import auth from "../middleware/auth";
 const router = express.Router();
@@ -14,10 +17,6 @@ function parsePositiveInt(value, fallback, max = Number.MAX_SAFE_INTEGER) {
   return Math.min(parsed, max);
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&');
-}
-
 function requestUserId(req) {
   return String(req.user?.userId || '');
 }
@@ -26,38 +25,35 @@ function settingsDocumentId(userId) {
   return `user_settings:${userId}`;
 }
 
-async function getUserPrivacy(userId) {
-  const record = await prisma.documentRecord.findUnique({ where: { id: settingsDocumentId(userId) } });
-  const settingsPrivacy = record?.data?.privacy || {};
-  return {
-    gameHistory: settingsPrivacy.gameHistoryVisibility !== 'private',
-  };
+async function canViewGameHistory(targetUser, currentUserId) {
+  const id = targetUser._id || targetUser.id;
+  if (id === currentUserId) return true;
+  const record = await prisma.documentRecord.findUnique({ where: { id: settingsDocumentId(id) } });
+  const visibility = record?.data?.privacy?.gameHistoryVisibility || targetUser.settings?.privacy?.gameHistoryVisibility;
+  if (visibility === "friends") return (targetUser.friends || []).some((friend) => playerId(friend) === currentUserId);
+  if (visibility) return visibility === "public";
+  return targetUser.privacy?.gameHistory !== false;
 }
 
-async function canViewGameHistory(targetUserId, currentUserId) {
-  if (String(targetUserId) === String(currentUserId)) return true;
-  const privacy = await getUserPrivacy(targetUserId);
-  return privacy?.gameHistory === false ? false : true;
-}
-
-function normalizeMove(move) {
-  return {
-    from: String(move.from || ''),
-    to: String(move.to || ''),
-    piece: String(move.piece || ''),
-    promotion: move.promotion ? String(move.promotion) : undefined,
-    timestamp: move.timestamp ? new Date(String(move.timestamp)) : new Date(),
-  };
-}
-
-function toResultEnum(result) {
-  if (result === 'white') return 'WHITE_WIN';
-  if (result === 'black') return 'BLACK_WIN';
-  return 'DRAW';
+function normalizeMoves(moves) {
+  const game = new Chess();
+  return moves.map((move) => {
+    const { from, to, promotion } = move || {};
+    if (!/^[a-h][1-8]$/.test(from) || !/^[a-h][1-8]$/.test(to)) throw new Error("Invalid square");
+    const played = game.move({ from, to, promotion: promotion && String(promotion).toLowerCase() });
+    const timestamp = new Date(move.timestamp ?? Date.now());
+    return {
+      from: played.from,
+      to: played.to,
+      piece: played.color + played.piece.toUpperCase(),
+      ...(played.promotion ? { promotion: played.promotion } : {}),
+      ...(Number.isFinite(timestamp.getTime()) ? { timestamp: timestamp.toISOString() } : {}),
+    };
+  });
 }
 
 function buildLeaderboardRow(user, stats) {
-  const statData = stats || {};
+  const statData = stats || user;
   const gamesPlayed = Number(statData.gamesPlayed || 0);
   const wins = Number(statData.gamesWon || 0);
   const losses = Number(statData.gamesLost || 0);
@@ -70,9 +66,9 @@ function buildLeaderboardRow(user, stats) {
     losses,
     draws,
     gamesPlayed,
-    isSupporter: Boolean(user.isPremium),
-    adsDisabled: false,
-    selectedBadge: user.isPremium ? 'supporter' : 'new-player',
+    isSupporter: Boolean(user.isSupporter || user.isPremium),
+    adsDisabled: Boolean(user.adsDisabled),
+    selectedBadge: user.selectedBadge || (user.isSupporter || user.isPremium ? 'supporter' : 'new-player'),
   };
 }
 
@@ -101,36 +97,16 @@ router.get('/history', auth, async (req, res) => {
     const currentUserId = requestUserId(req);
     const targetUserId = req.query.userId ? String(req.query.userId) : currentUserId;
 
-    const targetUser = await prisma.user.findUnique({ where: { id: targetUserId } });
-    if (!targetUser) {
+    const targetUser = await User.findById(targetUserId) || await prisma.user.findUnique({ where: { id: targetUserId } });
+    if (!targetUser || targetUser.deletedAt || targetUser.isBanned) {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    if (!(await canViewGameHistory(targetUserId, currentUserId))) {
+    if (!(await canViewGameHistory(targetUser, currentUserId))) {
       return res.status(403).json({ message: 'This game history is private' });
     }
 
-    const where = {
-      result: { not: null },
-      OR: [
-        { whitePlayerId: targetUserId },
-        { blackPlayerId: targetUserId },
-      ],
-    };
-
-    const [total, games] = await Promise.all([
-      prisma.game.count({ where }),
-      prisma.game.findMany({
-        where,
-        include: {
-          whitePlayer: { select: { username: true } },
-          blackPlayer: { select: { username: true } },
-        },
-        orderBy: [{ endedAt: 'desc' }, { startedAt: 'desc' }],
-        skip,
-        take: limit,
-      }),
-    ]);
+    const { total, games } = await listGameHistory(targetUserId, skip, limit);
 
     res.json({
       games,
@@ -149,7 +125,7 @@ router.get('/history', auth, async (req, res) => {
 
 router.post('/record', auth, async (req, res) => {
   try {
-    const { moves, playerColor = 'w', result } = req.body;
+    const { moves, playerColor = 'w', result, aiOpponent, aiDifficulty } = req.body || {};
 
     if (!Array.isArray(moves)) {
       return res.status(400).json({ message: 'Moves are required' });
@@ -164,19 +140,27 @@ router.post('/record', auth, async (req, res) => {
       return res.status(400).json({ message: 'Invalid player color' });
     }
 
-    const currentUserId = requestUserId(req);
-    const gameData = {
-      whitePlayerId: playerColor === 'w' ? currentUserId : null,
-      blackPlayerId: playerColor === 'b' ? currentUserId : null,
-      status: 'COMPLETED',
-      result: toResultEnum(String(result)),
-      moves: moves.map(normalizeMove),
-      startedAt: new Date(),
-      endedAt: new Date(),
-    };
+    let parsedMoves;
+    try {
+      parsedMoves = normalizeMoves(moves);
+    } catch {
+      return res.status(400).json({ message: "Moves must be a legal sequence from the starting position" });
+    }
 
-    const game = await prisma.game.create({ data: gameData });
-    res.status(201).json({ game });
+    const currentUserId = requestUserId(req);
+    const whitePlayer = playerColor === "w" ? currentUserId : null;
+    const blackPlayer = playerColor === "b" ? currentUserId : null;
+    const record = await createHistoryGame({
+      whitePlayer, blackPlayer, result,
+      winner: result === "white" ? whitePlayer : result === "black" ? blackPlayer : null,
+      status: "COMPLETED",
+      moves: parsedMoves,
+      aiOpponent: aiOpponent === true,
+      ...(aiOpponent === true && Number.isInteger(aiDifficulty) ? { aiDifficulty } : {}),
+      type: aiOpponent === true ? "ai" : "local",
+      endTime: new Date().toISOString(),
+    });
+    res.status(201).json({ game: await readHistoryGame(record.id) });
   } catch (error) {
     console.error('Record game error:', error);
     res.status(500).json({ message: 'Server error' });
@@ -196,16 +180,18 @@ router.get('/leaderboard', async (req, res) => {
       where.username = { contains: search, mode: 'insensitive' };
     }
 
-    const users = await prisma.user.findMany({
-      where,
-      select: {
-        id: true,
-        username: true,
-        rating: true,
-        isPremium: true,
-      },
-      take: 200,
-    });
+    const [legacyUsers, documents] = await Promise.all([
+      prisma.user.findMany({ where, select: {
+        id: true, mongoUserId: true, username: true, rating: true, isPremium: true,
+      } }),
+      prisma.documentRecord.findMany({ where: { collection: "User" } }),
+    ]);
+    const activeUsers = documents
+      .filter(({ data }) => data?.username && !data.deletedAt && !data.isBanned)
+      .map(({ id, data }) => ({ ...data, id }));
+    const documentIds = new Set(documents.map(({ id }) => id));
+    const legacy = legacyUsers.filter((user) => !documentIds.has(user.id) && !documentIds.has(user.mongoUserId));
+    const users = [...activeUsers.filter((user) => user.username.toLowerCase().includes(search.toLowerCase())), ...legacy];
 
     const stats = await prisma.stats.findMany({
       where: {
@@ -240,13 +226,7 @@ router.get('/active-room', auth, async (req, res) => {
 router.get('/:gameId', auth, async (req, res) => {
   try {
     const currentUserId = requestUserId(req);
-    const game = await prisma.game.findUnique({
-      where: { id: req.params.gameId },
-      include: {
-        whitePlayer: { select: { username: true } },
-        blackPlayer: { select: { username: true } },
-      },
-    });
+    const game = await readHistoryGame(req.params.gameId);
 
     if (!game) {
       return res.status(404).json({ message: 'Game not found' });

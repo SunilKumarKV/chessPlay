@@ -20,7 +20,7 @@ import {
 import { useStockfish } from "./useStockfish";
 import { useChessClock, TIME_CONTROLS } from "./useChessClock";
 import { useSoundEffects } from "./useSoundEffects";
-import { BACKEND_URL } from "../../../config/runtime";
+import { apiClient } from "../../../services/apiClient";
 
 function toSquareName([row, col]) {
   return `${String.fromCharCode(97 + col)}${8 - row}`;
@@ -127,6 +127,7 @@ export function useChessGame({
   const [capturedW, setCapturedW] = useState([]);
   const [capturedB, setCapturedB] = useState([]);
   const [hasRecordedGame, setHasRecordedGame] = useState(false);
+  const recordingGame = useRef(null);
   const [terminalStatus, setTerminalStatus] = useState(null);
   const [drawPending, setDrawPending] = useState(false);
   const [sanHistory, setSanHistory] = useState([]);
@@ -200,17 +201,19 @@ export function useChessGame({
         duration: null,
       };
 
-      await fetch(`${BACKEND_URL}/api/games/record`, {
+      if (recordingGame.current) return recordingGame.current;
+      const pending = apiClient("/api/games/record", {
         method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-        },
         body: JSON.stringify(payload),
+      }).then(() => {
+        if (recordingGame.current === pending) setHasRecordedGame(true);
+        return true;
+      }).catch((error) => {
+        if (recordingGame.current === pending) recordingGame.current = null;
+        throw error;
       });
-
-      setHasRecordedGame(true);
-      return true;
+      recordingGame.current = pending;
+      return pending;
     },
     [aiDifficulty, aiEnabled, getPlayerColor, history],
   );
@@ -236,12 +239,11 @@ export function useChessGame({
       return;
     }
 
-    if (isPlayableStatus(status) || hasRecordedGame || history.length === 0) return;
+    if (isPlayableStatus(status) || terminalStatus || hasRecordedGame || history.length === 0) return;
 
     const recordCompletedAIGame = async () => {
       try {
-        const winnerColor =
-          status === "checkmate" ? (turn === "w" ? "b" : "w") : null;
+        const winnerColor = status === "checkmate" ? opponent(clock.flagged || turn) : null;
         const gameResult = isDrawStatus(status)
           ? "draw"
           : winnerColor === "w"
@@ -257,6 +259,8 @@ export function useChessGame({
     recordCompletedAIGame();
   }, [
     status,
+    terminalStatus,
+    clock.flagged,
     aiEnabled,
     hasRecordedGame,
     history,
@@ -634,6 +638,7 @@ export function useChessGame({
     setHistory([]);
     setCapturedW([]);
     setCapturedB([]);
+    recordingGame.current = null;
     setHasRecordedGame(false);
     setTerminalStatus(null);
     setDrawPending(false);
