@@ -60,7 +60,7 @@ import rateLimit from "express-rate-limit";
 import hpp from "hpp";
 import jwt from "jsonwebtoken";
 import { checkDatabase } from "./lib/prisma";
-import { getJwtSecret } from "./utils/security";
+import { getJwtSecret, requiresEmailVerification } from "./utils/security";
 import { isValidMove as validateMove, applyMove, opponent, } from "./chessUtils";
 import { createInitialGameState, isPlayableStatus, toGameResult, } from "./gameState";
 import authRoutes from "./routes/auth";
@@ -270,9 +270,10 @@ io.use(async (socket, next) => {
       return next(new Error("Invalid token type"));
     }
     const user = await User.findById(decoded.userId);
-    if (!user) {
-      return next(new Error("User not found"));
+    if (!user || user.deletedAt || user.isBanned || decoded.tokenVersion !== (user.tokenVersion || 0)) {
+      return next(new Error("Invalid session"));
     }
+    if (requiresEmailVerification(user)) return next(new Error("Email verification required"));
 
     socket.user = user;
     next();
@@ -680,7 +681,10 @@ async function awardAbandonmentWin(roomId, abandonedColor) {
     gameState: roomData,
   });
 }
+app.set("disconnectUserSockets", (userId) => io.in(`user:${userId}`).disconnectSockets(true));
+
 io.on("connection", (socket) => {
+  socket.join(`user:${socket.user._id}`);
   console.log(`Player connected: ${socket.id}`);
 
   socket.join(`user:${socket.user._id}`);

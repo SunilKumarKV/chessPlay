@@ -1,9 +1,11 @@
 // @ts-nocheck
 import bcrypt from "bcryptjs";
+import { isDeepStrictEqual } from "node:util";
 import { prisma } from "./prisma";
 
 const store = new Map();
 const modelRegistry = new Map();
+const userSnapshots = new WeakMap();
 
 const USER_REF_PATHS = new Set([
   "actor",
@@ -263,6 +265,54 @@ async function writeDocument(collection, doc) {
   return { ...row.data, _id: row.id, id: row.id, createdAt: row.createdAt, updatedAt: row.updatedAt };
 }
 
+// Serialize updates to a single User document across requests and server processes.
+async function mutateUser(id, getPatch) {
+  const applyPatch = (current) => {
+    if (!current) return null;
+    const patch = getPatch(clone(current));
+    if (!patch) return null;
+    const next = { ...current, ...clone(patch), updatedAt: nowIso() };
+    if (current.email !== next.email) {
+      next.emailVerified = false;
+      next.emailVerificationTokenHash = null;
+      next.emailVerificationExpires = null;
+      next.emailVerificationSentAt = null;
+      next.passwordResetTokenHash = null;
+      next.passwordResetExpires = null;
+      next.passwordResetSentAt = null;
+    }
+    return next;
+  };
+  if (!prisma) {
+    const users = store.get("User");
+    const next = applyPatch(users?.get(id));
+    if (next) users.set(id, next);
+    return next;
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const [row] = await tx.$queryRaw`
+      SELECT data FROM document_records WHERE id = ${id} AND collection = 'User' FOR UPDATE
+    `;
+    const next = applyPatch(row?.data);
+    if (!next) return null;
+    await tx.documentRecord.update({ where: { id }, data: { data: next } });
+    return { ...next, _id: id, id };
+  });
+}
+
+function updateDocument(collection, doc, filter, update) {
+  if (collection === "User") {
+    return mutateUser(doc._id, (current) => {
+      const user = { ...current, _id: doc._id, id: doc._id };
+      if (!matchesFilter(user, filter)) return null;
+      const { _id, id, ...data } = applyUpdate(user, update);
+      return data;
+    });
+  }
+  return writeDocument(collection, applyUpdate(doc, update));
+}
+
 function applySelect(doc, fields) {
   if (!fields || !doc) return doc;
   const tokens = String(fields).split(/\s+/).filter(Boolean);
@@ -326,7 +376,10 @@ class Query {
 
 function hydrate(Model, doc) {
   if (!doc) return null;
-  return doc instanceof Model ? doc : new Model(doc);
+  if (doc instanceof Model) return doc;
+  const instance = new Model(doc);
+  if (Model.collectionName === "User") userSnapshots.set(instance, clone(instance));
+  return instance;
 }
 
 function normalizeSelect(select) {
@@ -452,16 +505,26 @@ function createPrismaDocumentModel(collection) {
       Object.assign(this, applyDefaults(collection, input));
       this._id = normalizeId(this._id || this.id);
       this.id = this._id;
-      this.__originalPassword = this.password;
     }
 
     async save() {
-      if (collection === "User" && this.password && !String(this.password).startsWith("$2")) {
-        this.password = await bcrypt.hash(this.password, 12);
+      const snapshot = userSnapshots.get(this);
+      let saved;
+      if (collection === "User" && snapshot) {
+        const patch = Object.fromEntries(Object.entries(clone(this)).filter(
+          ([key, value]) => !["_id", "id", "createdAt", "updatedAt"].includes(key) && !isDeepStrictEqual(value, snapshot[key]),
+        ));
+        if (patch.password) patch.password = await bcrypt.hash(patch.password, 12);
+        saved = await mutateUser(this._id, (current) => (
+          (current.tokenVersion || 0) === (snapshot.tokenVersion || 0) ? patch : null
+        ));
+        if (!saved) throw new Error("User changed during save");
+      } else {
+        if (collection === "User" && this.password) this.password = await bcrypt.hash(this.password, 12);
+        saved = await writeDocument(collection, applyDefaults(collection, this));
       }
-      const saved = await writeDocument(collection, applyDefaults(collection, this));
       Object.assign(this, saved);
-      this.__originalPassword = this.password;
+      if (collection === "User") userSnapshots.set(this, clone(this));
       return this;
     }
 
@@ -515,7 +578,8 @@ function createPrismaDocumentModel(collection) {
         return hydrate(DocumentModel, applySelect(populated, query.options.select));
       }
       if (!doc) return null;
-      const saved = await writeDocument(collection, applyUpdate(doc, query.update));
+      const saved = await updateDocument(collection, doc, query.filter, query.update);
+      if (!saved) return null;
       const result = query.options.new ? saved : doc;
       const populated = await applyPopulates(result, query.options.populate);
       return query.options.lean ? applySelect(populated, query.options.select) : hydrate(DocumentModel, applySelect(populated, query.options.select));
@@ -548,8 +612,9 @@ function createPrismaDocumentModel(collection) {
   DocumentModel.updateOne = async (filter = {}, update = {}, options = {}) => {
     const existing = (await readCollection(collection)).find((doc) => matchesFilter(doc, filter));
     if (existing) {
-      await writeDocument(collection, applyUpdate(existing, update));
-      return { acknowledged: true, matchedCount: 1, modifiedCount: 1, upsertedCount: 0 };
+      const updated = await updateDocument(collection, existing, filter, update);
+      const count = updated ? 1 : 0;
+      return { acknowledged: true, matchedCount: count, modifiedCount: count, upsertedCount: 0 };
     }
     if (options.upsert) {
       await DocumentModel.create(createDataFromUpdate(filter, update));
@@ -576,7 +641,7 @@ function createPrismaDocumentModel(collection) {
   DocumentModel.updateMany = async (filter = {}, update = {}) => {
     const docs = (await readCollection(collection)).filter((doc) => matchesFilter(doc, filter));
     for (const doc of docs) {
-      await writeDocument(collection, applyUpdate(doc, update));
+      await updateDocument(collection, doc, filter, update);
     }
     return { matchedCount: docs.length, modifiedCount: docs.length };
   };
@@ -588,7 +653,7 @@ function createPrismaDocumentModel(collection) {
       const { filter = {}, update = {}, upsert = false } = operation.updateOne;
       const existing = (await readCollection(collection)).find((doc) => matchesFilter(doc, filter));
     if (existing) {
-      await writeDocument(collection, applyUpdate(existing, update));
+      await updateDocument(collection, existing, filter, update);
       modifiedCount += 1;
     } else if (upsert) {
         await DocumentModel.create(createDataFromUpdate(filter, update));
@@ -619,4 +684,4 @@ function isValidId(value) {
   return typeof value === "string" && /^[a-zA-Z0-9_-]{8,64}$/.test(value);
 }
 
-export { createPrismaDocumentModel, isValidId };
+export { createPrismaDocumentModel, isValidId, mutateUser };

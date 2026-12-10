@@ -38,7 +38,9 @@ function validateProductionEmail(email) {
 }
 
 function validateStrongPassword(password) {
-  const value = String(password || '');
+  if (typeof password !== 'string') return 'Enter a password.';
+  const value = password;
+  if (Buffer.byteLength(value, 'utf8') > 72) return 'Password is too long.';
   if (value.length < 8) return 'Password must be at least 8 characters.';
   if (!/[a-z]/.test(value)) return 'Password must include a lowercase letter.';
   if (!/[A-Z]/.test(value)) return 'Password must include an uppercase letter.';
@@ -105,6 +107,14 @@ function isConfiguredAdminEmail(email) {
   return parseCsvEnv(process.env.ADMIN_EMAILS).includes(normalizeEmail(email));
 }
 
+export function isEmailOtpEnabled() {
+  return process.env.EMAIL_OTP_ENABLED === "true";
+}
+
+export function requiresEmailVerification(user) {
+  return isEmailOtpEnabled() && !user.emailVerified;
+}
+
 function authUserPayload(user) {
   const isAdmin = Boolean(user.isAdmin) || isConfiguredAdminEmail(user.email);
   return {
@@ -112,6 +122,7 @@ function authUserPayload(user) {
     username: user.username,
     email: user.email,
     emailVerified: Boolean(user.emailVerified),
+    emailVerificationRequired: requiresEmailVerification(user),
     gamesPlayed: user.gamesPlayed,
     gamesWon: user.gamesWon,
     rating: user.rating,
