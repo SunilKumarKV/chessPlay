@@ -1,6 +1,6 @@
 import { Badge, Button, Card } from "../../../components/ui";
 
-export default function PuzzleResultModal({ result, onClose, onNext }) {
+export default function PuzzleResultModal({ result, onClose, onNext, nextLabel = "Next puzzle" }) {
   if (!result?.completed) return null;
   const learning = result.learning || {};
   const hasRating = Number.isFinite(Number(learning.rating));
@@ -36,7 +36,7 @@ export default function PuzzleResultModal({ result, onClose, onNext }) {
 
         <div className="mt-6 grid gap-3 sm:grid-cols-2">
           <Button type="button" variant="secondary" onClick={onClose}>Review board</Button>
-          <Button type="button" onClick={onNext}>Next Puzzle</Button>
+          <Button type="button" onClick={onNext}>{nextLabel}</Button>
         </div>
       </Card>
     </div>

@@ -3,16 +3,18 @@ import crypto from "crypto";
 import express from "express";
 import rateLimit from "express-rate-limit";
 import jwt from "jsonwebtoken";
-import { isValidId } from "../utils/id";
 import { Chess } from "chess.js";
 import { hasPlanAccess } from "../services/planAccess";
 import Puzzle from "../models/Puzzle";
-import PuzzleAttempt from "../models/PuzzleAttempt";
-import PuzzleDailyUsage from "../models/PuzzleDailyUsage";
 import User from "../models/User";
 import { validateBody } from "../middleware/validate";
-import { getJwtSecret, getRequestAccessToken } from "../utils/security";
+import { getJwtSecret, getRequestAccessToken, requiresEmailVerification } from "../utils/security";
 import logger from "../utils/safeLogger";
+import {
+  incrementPuzzleCounters, insertPuzzleDocument, readAttempts, readPuzzleDocument, readUsage,
+  rewardPuzzleSolve, selectDailyPuzzle, selectTrainingPuzzle, updatePuzzleDocument,
+  wasPreviouslyIssued, withPuzzleOwner,
+} from "../repositories/puzzleProgressRepository";
 
 const router = express.Router();
 const VALID_DIFFICULTIES = new Set(["beginner", "intermediate", "advanced", "master"]);
@@ -34,11 +36,13 @@ const attemptLimiter = rateLimit({
 
 const validatePuzzleHint = validateBody({
   moveIndex: { max: 3, pattern: /^\d*$/ },
+  revision: { max: 10, pattern: /^\d*$/ },
 });
 
 const validatePuzzleSubmit = validateBody({
   move: { required: true, max: 5, pattern: /^[a-h][1-8][a-h][1-8][qrbn]?$/i },
   moveIndex: { required: true, max: 3, pattern: /^\d+$/ },
+  revision: { max: 10, pattern: /^\d*$/ },
 });
 
 function normalizeUci(value) {
@@ -64,7 +68,7 @@ function difficultyFromRating(rating) {
 function userPlan(user) {
   if (!user) return "guest";
   if (!hasPlanAccess(user)) return "free";
-  if (user.plan === "pro" || user.supporterPlan === "pro") return "premium_pro";
+  if (user.plan === "pro" || user.supporterPlan === "pro") return "premium_basic";
   if (user.plan === "premium" || user.supporterPlan === "premium") return "premium_pro";
   if (user.plan === "lifetime" || user.supporterPlan === "lifetime" || user.plan === "supporter_yearly" || user.supporterPlan === "supporter_yearly") return "premium_lifetime";
   if (user.isPremium || user.isSupporter || user.plan === "supporter_monthly" || user.supporterPlan === "supporter_monthly") {
@@ -86,7 +90,6 @@ function ownerFromRequest(req) {
 
   const fingerprint = [
     req.ip,
-    req.headers["x-forwarded-for"] || "",
     req.headers["user-agent"] || "",
   ].join("|");
   const guestKey = crypto.createHash("sha256").update(fingerprint).digest("hex");
@@ -99,12 +102,12 @@ function ownerFromRequest(req) {
   };
 }
 
-function limitPayload(owner, usage) {
+function limitPayload(owner, usage, day = dateKey()) {
   const limit = PLAN_LIMITS[owner.plan] ?? PLAN_LIMITS.guest;
   const used = usage?.used || 0;
   return {
     plan: owner.plan,
-    dateKey: dateKey(),
+    dateKey: day,
     limit,
     used,
     remaining: Math.max(limit - used, 0),
@@ -112,44 +115,29 @@ function limitPayload(owner, usage) {
   };
 }
 
-async function optionalAuth(req, _res, next) {
+async function optionalAuth(req, res, next) {
   const token = getRequestAccessToken(req);
   if (!token) return next();
   try {
     const secret = getJwtSecret("access");
     if (!secret) return next();
     const decoded = jwt.verify(token, secret);
-    const userId = decoded?.userId || decoded?.id;
-    if (!userId) return next();
-    req.puzzleUser = await User.findById(userId).select(
-      "plan supporterPlan planStatus planExpiresAt supporterExpiresAt isPremium isSupporter puzzlesSolved puzzleRating highestPuzzleRating",
+    if (decoded?.type !== "access" || !decoded.userId) return res.status(401).json({ message: "Invalid session." });
+    const user = await User.findById(decoded.userId).select(
+      "plan supporterPlan planStatus planExpiresAt supporterExpiresAt isPremium isSupporter puzzlesSolved puzzleRating highestPuzzleRating tokenVersion deletedAt isBanned emailVerified",
     );
+    if (!user || user.deletedAt || user.isBanned || decoded.tokenVersion !== (user.tokenVersion || 0)) {
+      return res.status(401).json({ message: "Sign in again to continue puzzle training." });
+    }
+    if (requiresEmailVerification(user)) return res.status(403).json({ message: "Email verification required." });
+    req.puzzleUser = user;
   } catch {
-    req.puzzleUser = null;
+    return res.status(401).json({ message: "Sign in again to continue puzzle training." });
   }
   next();
 }
 
 router.use(optionalAuth);
-
-async function getTodayUsage(owner) {
-  const limit = PLAN_LIMITS[owner.plan] ?? PLAN_LIMITS.guest;
-  return PuzzleDailyUsage.findOneAndUpdate(
-    { ownerKey: owner.ownerKey, dateKey: dateKey() },
-    {
-      $setOnInsert: {
-        ownerType: owner.ownerType,
-        user: owner.userId,
-        guestKey: owner.guestKey,
-        dateKey: dateKey(),
-        used: 0,
-        puzzleIds: [],
-      },
-      $set: { plan: owner.plan, limit },
-    },
-    { new: true, upsert: true },
-  );
-}
 
 function applyUci(game, move) {
   const uci = normalizeUci(move);
@@ -213,21 +201,6 @@ function explanationFor(puzzle) {
   };
 }
 
-function dateOffsetKey(daysAgo) {
-  const date = new Date();
-  date.setUTCDate(date.getUTCDate() - daysAgo);
-  return date.toISOString().slice(0, 10);
-}
-
-function puzzleBadgesFor(xp, streak, solved) {
-  return [
-    solved >= 1 && "puzzle-learner",
-    streak >= 3 && "puzzle-streak-3",
-    streak >= 7 && "puzzle-streak-7",
-    xp >= 500 && "tactics-500xp",
-  ].filter(Boolean);
-}
-
 function publicPuzzle(puzzle) {
   const position = presentedPosition(puzzle);
   const playerMoveCount = Math.max(Math.ceil((puzzle.moves.length - position.nextMoveIndex) / 2), 1);
@@ -255,122 +228,114 @@ function publicPuzzle(puzzle) {
   };
 }
 
-async function findSolvedPuzzleIds(owner) {
-  const attempts = await PuzzleAttempt.find({ ownerKey: owner.ownerKey, status: "solved" }).select("puzzleId").limit(1000);
-  return attempts.map((attempt) => attempt.puzzleId);
+function puzzleFrom(row) {
+  return row ? { ...row.data, _id: row.id } : null;
 }
 
-async function samplePuzzle(match) {
-  const result = await Puzzle.aggregate([{ $match: match }, { $sample: { size: 1 } }]);
-  if (!result.length) return null;
-  return Puzzle.findById(result[0]._id);
+function canPlay(owner, puzzle) {
+  return Boolean(puzzle && puzzle.moves?.length >= 2 && (
+    owner.plan.startsWith("premium_") || (!puzzle.isPremium && !PREMIUM_DIFFICULTIES.has(puzzle.difficulty))
+  ));
 }
 
-async function selectPuzzle(owner, difficulty, theme = "") {
-  const baseMatch = {
-    isActive: true,
-    difficulty,
-    "moves.1": { $exists: true },
-  };
-  if (theme) baseMatch.themes = theme;
-  if (!owner.plan.startsWith("premium_")) baseMatch.isPremium = false;
-
-  const solvedPuzzleIds = await findSolvedPuzzleIds(owner);
-  const unsolvedMatch = solvedPuzzleIds.length ? { ...baseMatch, puzzleId: { $nin: solvedPuzzleIds } } : baseMatch;
-  return (
-    await samplePuzzle(unsolvedMatch) ||
-    await samplePuzzle(baseMatch) ||
-    await samplePuzzle({ isActive: true, isPremium: owner.plan.startsWith("premium_") ? { $in: [true, false] } : false })
-  );
+function mergedUsage(rows) {
+  const ids = [...new Set(rows.flatMap(({ data }) => Array.isArray(data.puzzleIds) ? data.puzzleIds : []))];
+  // Retain usage recorded by older clients, including attempts without preserved puzzle IDs.
+  return { puzzleIds: ids, used: Math.max(ids.length, ...rows.map(({ data }) => Number(data.used) || 0)) };
 }
 
-async function reusableActivePuzzle(owner, difficulty, theme = "") {
-  const recent = new Date(Date.now() - 10 * 60 * 1000);
-  const attempt = await PuzzleAttempt.findOne({
-    ownerKey: owner.ownerKey,
-    difficulty,
-    status: { $in: ["started", "in_progress"] },
-    updatedAt: { $gte: recent },
-  }).sort({ updatedAt: -1 });
-  if (!attempt) return null;
-
-  const match = { puzzleId: attempt.puzzleId, isActive: true, difficulty };
-  if (theme) match.themes = theme;
-  if (!owner.plan.startsWith("premium_")) match.isPremium = false;
-  return Puzzle.findOne(match);
+function firstSolveTimestamp(rows) {
+  const solved = rows.find(({ data }) => data.firstSolvedAt || data.completedAt || data.status === "solved");
+  return solved ? solved.data.firstSolvedAt || solved.data.completedAt || solved.updatedAt.toISOString() : null;
 }
 
-async function consumeDailyPuzzle(owner, puzzle) {
-  const limit = PLAN_LIMITS[owner.plan] ?? PLAN_LIMITS.guest;
-  const usage = await getTodayUsage(owner);
-  if (usage.used >= limit) {
-    return { blocked: true, usage };
+function solvedPreviously(rows) {
+  return Boolean(firstSolveTimestamp(rows));
+}
+
+function validPuzzleLine(row) {
+  const puzzle = puzzleFrom(row);
+  try {
+    buildGameAtIndex(puzzle, puzzle.moves.length);
+    return true;
+  } catch {
+    return false;
   }
-
-  usage.used += 1;
-  usage.plan = owner.plan;
-  usage.limit = limit;
-  usage.user = owner.userId;
-  if (!usage.puzzleIds.includes(puzzle.puzzleId)) usage.puzzleIds.push(puzzle.puzzleId);
-  await usage.save();
-
-  await PuzzleAttempt.findOneAndUpdate(
-    { ownerKey: owner.ownerKey, puzzleId: puzzle.puzzleId },
-    {
-      $setOnInsert: {
-        puzzle: puzzle._id,
-        puzzleId: puzzle.puzzleId,
-        ownerType: owner.ownerType,
-        user: owner.userId,
-        difficulty: puzzle.difficulty,
-        startedAt: new Date(),
-      },
-      $set: { status: "started", currentIndex: 1 },
-    },
-    { upsert: true, new: true },
-  );
-
-  return { blocked: false, usage };
 }
 
-function limitReachedResponse(res, owner, usage) {
+function publicProgress(puzzle, attempt) {
+  const start = presentedPosition(puzzle);
+  const data = attempt?.data || {};
+  const storedIndex = Number(data.currentIndex);
+  const index = Number.isInteger(storedIndex) && storedIndex >= start.nextMoveIndex && storedIndex <= puzzle.moves.length
+    ? storedIndex
+    : start.nextMoveIndex;
+  const completed = data.status === "solved";
+  const moveIndex = completed ? puzzle.moves.length : index;
+  const fen = data.currentFen || buildGameAtIndex(puzzle, moveIndex).fen();
+  const lastMove = data.boardLastMove || puzzle.moves[moveIndex - 1] || null;
+  return {
+    fen, moveIndex, lastMove, completed,
+    revision: Number(data.revision || 0),
+    hintsUsed: Number(data.hintsUsed || 0),
+    learning: completed ? explanationFor(puzzle) : null,
+  };
+}
+
+function sessionPayload(puzzle, attempt) {
+  return { ...publicPuzzle(puzzle), ...publicProgress(puzzle, attempt) };
+}
+
+function limitReachedResponse(res, owner, usage, day) {
   return res.status(429).json({
     limitReached: true,
-    message: "Daily puzzle limit reached. Upgrade to unlock more tactical training today.",
+    message: "Daily puzzle limit reached. Come back after midnight UTC or upgrade for a higher limit.",
     upgradeMessage: "Upgrade to increase your daily puzzle limit and unlock premium difficulties.",
-    limits: limitPayload(owner, usage),
+    limits: limitPayload(owner, usage, day),
   });
 }
 
 router.get("/limits/me", async (req, res) => {
   try {
     const owner = ownerFromRequest(req);
-    const usage = await getTodayUsage(owner);
-    res.json({ limits: limitPayload(owner, usage) });
+    const day = dateKey();
+    const usage = mergedUsage(await readUsage(owner.ownerKey, day));
+    res.json({ limits: limitPayload(owner, usage, day) });
   } catch {
     res.status(500).json({ message: "Unable to load puzzle limits." });
   }
 });
 
+function groupedAttempts(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const id = row.data.puzzleId;
+    if (typeof id !== "string") continue;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(row);
+  }
+  return groups;
+}
+
 router.get("/stats/me", async (req, res) => {
   try {
     const owner = ownerFromRequest(req);
-    const [solved, failed, started, usage] = await Promise.all([
-      PuzzleAttempt.countDocuments({ ownerKey: owner.ownerKey, status: "solved" }),
-      PuzzleAttempt.countDocuments({ ownerKey: owner.ownerKey, status: "failed" }),
-      PuzzleAttempt.countDocuments({ ownerKey: owner.ownerKey }),
-      getTodayUsage(owner),
-    ]);
+    const day = dateKey();
+    const [rows, usageRows] = await Promise.all([readAttempts(owner.ownerKey), readUsage(owner.ownerKey, day)]);
+    const attempts = [...groupedAttempts(rows).values()];
+    const solved = attempts.filter(solvedPreviously).length;
+    const failed = attempts.filter((group) => !solvedPreviously(group)
+      && (group[0].data.status === "failed" || group[0].data.mistakeCount > 0)).length;
     res.json({
       stats: {
         solved,
         failed,
-        started,
-        accuracy: started ? Math.round((solved / started) * 100) : 0,
+        started: attempts.length,
+        accuracy: attempts.length ? Math.round((solved / attempts.length) * 100) : 0,
         rating: req.puzzleUser?.puzzleRating || 1200,
         highestRating: req.puzzleUser?.highestPuzzleRating || 1200,
       },
-      limits: limitPayload(owner, usage),
+      limits: limitPayload(owner, mergedUsage(usageRows), day),
     });
   } catch {
     res.status(500).json({ message: "Unable to load puzzle stats." });
@@ -380,256 +345,255 @@ router.get("/stats/me", async (req, res) => {
 router.get("/history/me", async (req, res) => {
   try {
     const owner = ownerFromRequest(req);
-    const attempts = await PuzzleAttempt.find({ ownerKey: owner.ownerKey })
-      .sort({ updatedAt: -1 })
-      .limit(20)
-      .select("puzzleId difficulty status hintsUsed mistakeCount movesSubmitted timeSpentMs completedAt updatedAt");
-    res.json({ history: attempts });
+    const groups = [...groupedAttempts(await readAttempts(owner.ownerKey)).values()].slice(0, 20);
+    const history = groups.map((rows) => {
+      const [{ data, updatedAt }] = rows;
+      return {
+        puzzleId: data.puzzleId, difficulty: data.difficulty,
+        status: solvedPreviously(rows) ? "solved" : data.status,
+        hintsUsed: data.hintsUsed, mistakeCount: data.mistakeCount, movesSubmitted: data.movesSubmitted,
+        timeSpentMs: data.timeSpentMs, completedAt: data.firstSolvedAt || data.completedAt, updatedAt,
+      };
+    });
+    res.json({ history });
   } catch {
     res.status(500).json({ message: "Unable to load puzzle history." });
   }
 });
 
-router.get("/daily", async (req, res) => {
-  return handleNextPuzzle(req, res, req.query.difficulty || "beginner");
-});
+router.get("/daily", (req, res) => handleNextPuzzle(req, res, true));
+router.get("/next", (req, res) => handleNextPuzzle(req, res, false));
 
-router.get("/next", async (req, res) => {
-  return handleNextPuzzle(req, res, req.query.difficulty || "beginner");
-});
-
-async function handleNextPuzzle(req, res, requestedDifficulty) {
+async function handleNextPuzzle(req, res, daily) {
   try {
-    const difficulty = VALID_DIFFICULTIES.has(requestedDifficulty) ? requestedDifficulty : "beginner";
+    const difficulty = VALID_DIFFICULTIES.has(req.query.difficulty) ? req.query.difficulty : "beginner";
     const owner = ownerFromRequest(req);
-    const usage = await getTodayUsage(owner);
+    const premium = owner.plan.startsWith("premium_");
+    const theme = !daily && premium ? String(req.query.theme || "").trim().slice(0, 60) : "";
+    const limit = PLAN_LIMITS[owner.plan] ?? PLAN_LIMITS.guest;
+    const day = dateKey();
+    res.set("Cache-Control", "private, no-store");
+    const response = await withPuzzleOwner(owner.ownerKey, async (tx) => {
+      const usageRows = await readUsage(owner.ownerKey, day, tx);
+      const usage = mergedUsage(usageRows);
+      const limits = limitPayload(owner, usage, day);
+      if (PREMIUM_DIFFICULTIES.has(difficulty) && !premium) return { status: 402, limits };
 
-    if (PREMIUM_DIFFICULTIES.has(difficulty) && !owner.plan.startsWith("premium_")) {
-      return res.status(402).json({
-        premiumRequired: true,
-        message: "Advanced and master puzzles are premium training sets.",
-        upgradeMessage: "Upgrade to unlock advanced and master tactical puzzles.",
-        limits: limitPayload(owner, usage),
-      });
-    }
-
-    const theme = owner.plan.startsWith("premium_") ? String(req.query.theme || "").trim() : "";
-    if (req.query.fresh !== "1") {
-      const activePuzzle = await reusableActivePuzzle(owner, difficulty, theme);
-      if (activePuzzle) {
-        return res.json({
-          puzzle: publicPuzzle(activePuzzle),
-          limits: limitPayload(owner, usage),
-        });
-      }
-    }
-
-    if (usage.used >= (PLAN_LIMITS[owner.plan] ?? PLAN_LIMITS.guest)) {
-      return limitReachedResponse(res, owner, usage);
-    }
-
-    const puzzle = await selectPuzzle(owner, difficulty, theme);
-    if (!puzzle) {
-      return res.json({
-        puzzle: null,
-        message: "No active puzzles are available yet. Import the Lichess CC0 puzzle CSV or seed the sample dataset.",
-        limits: limitPayload(owner, usage),
-      });
-    }
-
-    const consumed = await consumeDailyPuzzle(owner, puzzle);
-    if (consumed.blocked) return limitReachedResponse(res, owner, consumed.usage);
-
-    res.json({
-      puzzle: publicPuzzle(puzzle),
-      limits: limitPayload(owner, consumed.usage),
-    });
-  } catch (error) {
-    logger.error("Puzzle next failed:", error.message);
-    res.status(500).json({ message: "Unable to load the next puzzle." });
-  }
-}
-
-router.post("/:id/hint", attemptLimiter, validatePuzzleHint, async (req, res) => {
-  try {
-    const owner = ownerFromRequest(req);
-    const puzzle = await findPuzzle(req.params.id);
-    if (!puzzle) return res.status(404).json({ message: "Puzzle not found." });
-
-    const attempt = await PuzzleAttempt.findOneAndUpdate(
-      { ownerKey: owner.ownerKey, puzzleId: puzzle.puzzleId },
-      {
-        $setOnInsert: {
-          puzzle: puzzle._id,
-          puzzleId: puzzle.puzzleId,
-          ownerType: owner.ownerType,
-          user: owner.userId,
-          difficulty: puzzle.difficulty,
-          currentIndex: 1,
-          startedAt: new Date(),
-        },
-      },
-      { upsert: true, new: true },
-    );
-
-    const hintLimit = owner.plan.startsWith("premium_") ? 3 : 1;
-    if (attempt.hintsUsed >= hintLimit) {
-      return res.status(429).json({
-        message: "No hints left for this puzzle.",
-        hintsUsed: attempt.hintsUsed,
-        hintsLimit: hintLimit,
-      });
-    }
-
-    const moveIndex = Math.max(Number.parseInt(req.body?.moveIndex, 10) || attempt.currentIndex || 1, 1);
-    const expected = normalizeUci(puzzle.moves[moveIndex]);
-    if (!expected) return res.status(400).json({ message: "No hint is available for this move." });
-
-    const nextHintsUsed = attempt.hintsUsed + 1;
-    attempt.hintsUsed = nextHintsUsed;
-    await attempt.save();
-
-    const levels = [
-      { level: 1, type: "piece", text: `Move the piece on ${expected.slice(0, 2).toUpperCase()}.` },
-      { level: 2, type: "target", text: `The target square is ${expected.slice(2, 4).toUpperCase()}.` },
-      { level: 3, type: "move", text: `The full move is ${expected.toUpperCase()}.` },
-    ];
-    const hint = levels[Math.min(nextHintsUsed - 1, levels.length - 1)];
-    res.json({
-      hint: { ...hint, from: expected.slice(0, 2), to: expected.slice(2, 4), move: hint.type === "move" ? expected : "" },
-      hintsUsed: nextHintsUsed,
-      hintsLimit: hintLimit,
-    });
-  } catch {
-    res.status(500).json({ message: "Unable to load a hint." });
-  }
-});
-
-router.post("/:id/submit", attemptLimiter, validatePuzzleSubmit, async (req, res) => {
-  try {
-    const move = normalizeUci(req.body?.move);
-    const moveIndex = Number.parseInt(req.body?.moveIndex, 10);
-    if (!isValidUci(move) || !Number.isInteger(moveIndex) || moveIndex < 0) {
-      return res.status(400).json({ message: "Submit a valid chess move and move index." });
-    }
-
-    const owner = ownerFromRequest(req);
-    const puzzle = await findPuzzle(req.params.id);
-    if (!puzzle) return res.status(404).json({ message: "Puzzle not found." });
-
-    const expected = normalizeUci(puzzle.moves[moveIndex]);
-    if (!expected) return res.status(400).json({ message: "This puzzle line is complete." });
-
-    const game = buildGameAtIndex(puzzle, moveIndex);
-    const legalMove = applyUci(game, move);
-    if (!legalMove) return res.status(400).json({ correct: false, message: "Illegal move. Try another candidate move." });
-
-    const isMateInOneException = moveIndex === 1 && puzzle.moves.length <= 2 && game.isCheckmate();
-    const correct = move === expected || isMateInOneException;
-    const attempt = await PuzzleAttempt.findOneAndUpdate(
-      { ownerKey: owner.ownerKey, puzzleId: puzzle.puzzleId },
-      {
-        $setOnInsert: {
-          puzzle: puzzle._id,
-          puzzleId: puzzle.puzzleId,
-          ownerType: owner.ownerType,
-          user: owner.userId,
-          difficulty: puzzle.difficulty,
-          startedAt: new Date(),
-        },
-      },
-      { upsert: true, new: true },
-    );
-
-    puzzle.attempts += 1;
-
-    if (!correct) {
-      attempt.status = "failed";
-      attempt.mistakeCount += 1;
-      attempt.lastMove = move;
-      attempt.movesSubmitted.push(move);
-      await Promise.all([attempt.save(), puzzle.save()]);
-      return res.json({
-        correct: false,
-        completed: false,
-        message: "Try again. Look for the forcing move in the tactic line.",
-        fen: buildGameAtIndex(puzzle, moveIndex).fen(),
-        moveIndex,
-      });
-    }
-
-    attempt.status = "in_progress";
-    attempt.lastMove = move;
-    attempt.movesSubmitted.push(move);
-    let nextMoveIndex = moveIndex + 1;
-    let opponentMove = "";
-    if (puzzle.moves[nextMoveIndex]) {
-      opponentMove = normalizeUci(puzzle.moves[nextMoveIndex]);
-      applyUci(game, opponentMove);
-      nextMoveIndex += 1;
-    }
-
-    const completed = nextMoveIndex >= puzzle.moves.length;
-    if (completed) {
-      attempt.status = "solved";
-      attempt.completedAt = new Date();
-      attempt.timeSpentMs = Math.max(0, attempt.completedAt.getTime() - new Date(attempt.startedAt || attempt.createdAt || Date.now()).getTime());
-      puzzle.solves += 1;
-      if (owner.userId) {
-        const user = await User.findById(owner.userId).select("puzzlesSolved puzzleXp puzzleStreak puzzleLastSolvedDate badges").catch(() => null);
-        if (user) {
-          const today = dateOffsetKey(0);
-          const yesterday = dateOffsetKey(1);
-          const nextStreak = user.puzzleLastSolvedDate === today ? user.puzzleStreak : user.puzzleLastSolvedDate === yesterday ? user.puzzleStreak + 1 : 1;
-          const xpGain = Math.max(10, Math.round((puzzle.rating || 1000) / 100));
-          const solvedCount = (user.puzzlesSolved || 0) + 1;
-          const nextXp = (user.puzzleXp || 0) + xpGain;
-          user.puzzlesSolved = solvedCount;
-          user.puzzleRating = puzzle.rating || 1200;
-          user.highestPuzzleRating = Math.max(user.highestPuzzleRating || 1200, puzzle.rating || 1200);
-          user.puzzleXp = nextXp;
-          user.puzzleStreak = nextStreak;
-          user.puzzleLastSolvedDate = today;
-          user.badges = Array.from(new Set([...(user.badges || []), ...puzzleBadgesFor(nextXp, nextStreak, solvedCount)]));
-          await user.save().catch(() => {});
+      const attempts = groupedAttempts(await readAttempts(owner.ownerKey, tx));
+      if (!daily && req.query.fresh !== "1") {
+        for (const [id, [attempt]] of attempts) {
+          const data = attempt.data;
+          if (data.difficulty !== difficulty || data.mode === "daily" || !["started", "in_progress", "failed", "solved"].includes(data.status)) continue;
+          if (!data.issuedAt && !await wasPreviouslyIssued(tx, owner.ownerKey, id)) continue;
+          const previous = puzzleFrom(await readPuzzleDocument(id, tx));
+          if (canPlay(owner, previous) && (!theme || previous.themes?.includes(theme))) {
+            return { status: 200, puzzle: sessionPayload(previous, attempt), limits };
+          }
         }
       }
-    }
 
-    attempt.currentIndex = nextMoveIndex;
-    await Promise.all([attempt.save(), puzzle.save()]);
+      const solved = [...attempts.entries()].filter(([, rows]) => solvedPreviously(rows)).map(([id]) => id);
+      const row = daily
+        ? await selectDailyPuzzle(tx, day, difficulty, PREMIUM_DIFFICULTIES.has(difficulty), validPuzzleLine)
+        : await selectTrainingPuzzle(tx, difficulty, theme, premium, usage.puzzleIds, solved, validPuzzleLine);
+      const puzzle = puzzleFrom(row);
+      if (!canPlay(owner, puzzle)) return { status: 200, puzzle: null, limits };
+      const id = puzzle.puzzleId;
+      const alreadyUsed = usage.puzzleIds.includes(id);
+      // Training at its limit can resume an issued attempt above, but cannot rotate through the pool.
+      if (usage.used >= limit && (!daily || !alreadyUsed)) return { status: 429, usage };
 
-    res.json({
-      correct: true,
-      completed,
-      message: completed ? "Puzzle completed." : "Correct. Continue the tactic line.",
-      fen: game.fen(),
-      moveIndex: nextMoveIndex,
-      move,
-      opponentMove,
-      progress: {
-        completedMoves: attempt.movesSubmitted.length,
-        totalPlayerMoves: Math.max(Math.ceil((puzzle.moves.length - 1) / 2), 1),
-      },
-      learning: completed ? explanationFor(puzzle) : null,
+      let [attempt] = attempts.get(id) || [];
+      if (!alreadyUsed) {
+        const next = {
+          ownerKey: owner.ownerKey, ownerType: owner.ownerType, user: owner.userId, guestKey: owner.guestKey,
+          dateKey: day, used: usage.used + 1, puzzleIds: [...usage.puzzleIds, id], plan: owner.plan, limit,
+        };
+        if (usageRows.length) await updatePuzzleDocument(tx, usageRows[0], next);
+        else await insertPuzzleDocument(tx, "PuzzleDailyUsage", next);
+        usage.used = next.used;
+      }
+
+      const now = new Date().toISOString();
+      const mode = daily ? "daily" : "training";
+      if (attempt) {
+        const firstSolvedAt = firstSolveTimestamp(attempts.get(id) || []);
+        const restarted = !daily && attempt.data.status === "solved" && req.query.fresh === "1";
+        const progress = restarted ? resetProgress(puzzle, attempt) : {};
+        attempt = await updatePuzzleDocument(tx, attempt, {
+          ...progress, mode, issuedAt: attempt.data.issuedAt || now,
+          ...(firstSolvedAt ? { firstSolvedAt } : {}),
+        });
+      } else {
+        const position = presentedPosition(puzzle);
+        attempt = await insertPuzzleDocument(tx, "PuzzleAttempt", {
+          ownerKey: owner.ownerKey, ownerType: owner.ownerType, user: owner.userId,
+          puzzle: puzzle._id, puzzleId: id, difficulty, mode, status: "started",
+          issuedAt: now, startedAt: now, currentFen: position.fen, currentIndex: position.nextMoveIndex,
+          hintsUsed: 0, mistakeCount: 0, revision: 0, movesSubmitted: [],
+        });
+      }
+      return { status: 200, puzzle: sessionPayload(puzzle, attempt), limits: limitPayload(owner, usage, day) };
     });
-  } catch {
-    res.status(500).json({ message: "Unable to validate puzzle move." });
+    if (response.status === 402) {
+      return res.status(402).json({
+        premiumRequired: true, message: "Advanced and master puzzles are premium training sets.", limits: response.limits,
+      });
+    }
+    if (response.status === 429) return limitReachedResponse(res, owner, response.usage, day);
+    return res.json({
+      puzzle: response.puzzle, limits: response.limits,
+      ...(daily ? { dailyDate: day } : {}),
+      ...(!response.puzzle ? { message: "No active puzzles match this selection." } : {}),
+    });
+  } catch (error) {
+    logger.error("Puzzle selection failed:", error.message);
+    return res.status(500).json({ message: "Unable to load the next puzzle." });
   }
-});
-
-async function findPuzzle(id) {
-  const query = isValidId(id)
-    ? { $or: [{ _id: id }, { puzzleId: id }], isActive: true }
-    : { puzzleId: id, isActive: true };
-  return Puzzle.findOne(query);
 }
+
+function resetProgress(puzzle, attempt) {
+  const start = presentedPosition(puzzle);
+  return {
+    status: "started", currentFen: start.fen, currentIndex: start.nextMoveIndex,
+    boardLastMove: start.initialMove, startedAt: new Date().toISOString(),
+    revision: Number(attempt.data.revision || 0) + 1, lastSubmission: null, movesSubmitted: [],
+  };
+}
+
+async function puzzleAction(req, res, action) {
+  try {
+    const owner = ownerFromRequest(req);
+    const response = await withPuzzleOwner(owner.ownerKey, async (tx) => {
+      const puzzle = puzzleFrom(await readPuzzleDocument(req.params.id, tx));
+      if (!canPlay(owner, puzzle)) return { status: 404, message: "Puzzle not available." };
+      const rows = await readAttempts(owner.ownerKey, tx, puzzle.puzzleId);
+      const [attempt] = rows;
+      if (!attempt || (!attempt.data.issuedAt && !await wasPreviouslyIssued(tx, owner.ownerKey, puzzle.puzzleId))) {
+        return { status: 409, message: "Start the puzzle before playing it." };
+      }
+      return action({ tx, owner, puzzle, attempt, rows });
+    });
+    const { status = 200, ...body } = response;
+    return res.status(status).json(body);
+  } catch (error) {
+    logger.error("Puzzle action failed:", error.message);
+    return res.status(500).json({ message: "Unable to update this puzzle." });
+  }
+}
+
+function staleProgress(puzzle, attempt) {
+  return { status: 409, message: "Puzzle progress changed. The board has been refreshed.", puzzle: sessionPayload(puzzle, attempt) };
+}
+
+function matchesPosition(body, state) {
+  return (body?.moveIndex == null || body.moveIndex === "" || Number(body.moveIndex) === state.moveIndex)
+    && (body?.revision == null || body.revision === "" || Number(body.revision) === state.revision);
+}
+
+router.post("/:id/reset", attemptLimiter, (req, res) => puzzleAction(req, res, async ({ tx, puzzle, attempt, rows }) => {
+  const state = publicProgress(puzzle, attempt);
+  if (!matchesPosition(req.body, state)) return staleProgress(puzzle, attempt);
+  const firstSolvedAt = firstSolveTimestamp(rows);
+  const saved = await updatePuzzleDocument(tx, attempt, {
+    ...resetProgress(puzzle, attempt),
+    ...(firstSolvedAt ? { firstSolvedAt } : {}),
+  });
+  return { puzzle: sessionPayload(puzzle, saved) };
+}));
+
+router.post("/:id/hint", attemptLimiter, validatePuzzleHint, (req, res) => puzzleAction(req, res, async ({ tx, owner, puzzle, attempt }) => {
+  const state = publicProgress(puzzle, attempt);
+  if (state.completed || !matchesPosition(req.body, state)) return staleProgress(puzzle, attempt);
+  const hintsLimit = owner.plan.startsWith("premium_") ? 3 : 1;
+  if (state.hintsUsed >= hintsLimit) {
+    return { status: 429, message: "No hints left for this puzzle.", hintsUsed: state.hintsUsed, hintsLimit };
+  }
+  const expected = normalizeUci(puzzle.moves[state.moveIndex]);
+  if (!expected) return { status: 400, message: "No hint is available for this move." };
+  const hintsUsed = state.hintsUsed + 1;
+  await updatePuzzleDocument(tx, attempt, { hintsUsed });
+  const from = expected.slice(0, 2);
+  const to = expected.slice(2, 4);
+  const hint = [
+    { level: 1, type: "piece", text: `Move the piece on ${from.toUpperCase()}.`, from },
+    { level: 2, type: "target", text: `The target square is ${to.toUpperCase()}.`, to },
+    { level: 3, type: "move", text: `The full move is ${expected.toUpperCase()}.`, from, to, move: expected },
+  ][hintsUsed - 1];
+  return { hint, hintsUsed, hintsLimit };
+}));
+
+router.post("/:id/submit", attemptLimiter, validatePuzzleSubmit, (req, res) => puzzleAction(req, res, async ({ tx, owner, puzzle, attempt, rows }) => {
+  const state = publicProgress(puzzle, attempt);
+  const move = normalizeUci(req.body?.move);
+  if (!isValidUci(move)) return { status: 400, correct: false, message: "Submit a valid chess move." };
+  const previous = attempt.data.lastSubmission;
+  if (previous?.move === move && previous.moveIndex === Number(req.body.moveIndex)
+    && (req.body.revision == null || previous.revision === Number(req.body.revision))) {
+    return previous.response;
+  }
+  if (state.completed || !matchesPosition(req.body, state)) return staleProgress(puzzle, attempt);
+
+  const game = new Chess(state.fen);
+  if (!applyUci(game, move)) return { status: 400, correct: false, message: "Illegal move. Try another candidate move." };
+  const expected = normalizeUci(puzzle.moves[state.moveIndex]);
+  const correct = move === expected || (state.moveIndex === 1 && puzzle.moves.length <= 2 && game.isCheckmate());
+  let moveIndex = state.moveIndex;
+  let opponentMove = "";
+  if (correct) {
+    moveIndex += 1;
+    if (puzzle.moves[moveIndex]) {
+      opponentMove = normalizeUci(puzzle.moves[moveIndex]);
+      if (!applyUci(game, opponentMove)) throw new Error("Puzzle reply is not legal.");
+      moveIndex += 1;
+    }
+  }
+
+  const completed = correct && moveIndex >= puzzle.moves.length;
+  const firstSolve = completed && !solvedPreviously(rows);
+  const now = new Date();
+  const response = {
+    correct, completed, moveIndex, move, opponentMove,
+    revision: state.revision + 1,
+    fen: correct ? game.fen() : state.fen,
+    lastMove: correct ? opponentMove || move : state.lastMove,
+    message: completed ? "Puzzle completed." : correct ? "Correct. Continue the tactic line." : "Try again. Look for the forcing move.",
+    progress: {
+      completedMoves: Math.min(Math.floor(moveIndex / 2), Math.ceil((puzzle.moves.length - 1) / 2)),
+      totalPlayerMoves: Math.max(Math.ceil((puzzle.moves.length - 1) / 2), 1),
+    },
+    learning: completed ? explanationFor(puzzle) : null,
+  };
+
+  await incrementPuzzleCounters(tx, puzzle._id, firstSolve);
+  if (firstSolve && owner.userId) await rewardPuzzleSolve(tx, owner.userId, Number(puzzle.rating), dateKey(now));
+  const firstSolvedAt = firstSolveTimestamp(rows);
+  await updatePuzzleDocument(tx, attempt, {
+    status: completed ? "solved" : correct ? "in_progress" : "failed",
+    currentFen: response.fen, currentIndex: moveIndex, boardLastMove: response.lastMove,
+    revision: response.revision, lastMove: move,
+    mistakeCount: Number(attempt.data.mistakeCount || 0) + Number(!correct),
+    movesSubmitted: [...(Array.isArray(attempt.data.movesSubmitted) ? attempt.data.movesSubmitted : []), move],
+    lastSubmission: { move, moveIndex: state.moveIndex, revision: state.revision, response },
+    ...(completed ? {
+      firstSolvedAt: firstSolvedAt || now.toISOString(),
+      completedAt: now.toISOString(),
+      timeSpentMs: Math.max(0, now.getTime() - new Date(attempt.data.startedAt || attempt.createdAt).getTime()),
+    } : {}),
+  });
+  return response;
+}));
 
 router.get("/", async (req, res) => {
   try {
     const difficulty = VALID_DIFFICULTIES.has(req.query.difficulty) ? req.query.difficulty : null;
     const filter = { isActive: true };
     if (difficulty) filter.difficulty = difficulty;
+    if (!ownerFromRequest(req).plan.startsWith("premium_")) {
+      filter.isPremium = false;
+      if (PREMIUM_DIFFICULTIES.has(difficulty)) return res.json({ puzzles: [] });
+      if (!difficulty) filter.difficulty = { $nin: [...PREMIUM_DIFFICULTIES] };
+    }
     const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 20, 1), 50);
     const puzzles = await Puzzle.find(filter).sort({ rating: 1 }).limit(limit);
     res.json({ puzzles: puzzles.map(publicPuzzle) });

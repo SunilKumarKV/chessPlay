@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Chess } from "chess.js";
 import { apiClient } from "../services/apiClient";
 import PuzzleBoard from "../features/puzzles/components/PuzzleBoard";
+import PromotionModal from "../features/chess/components/PromotionModal";
 import PuzzleControls from "../features/puzzles/components/PuzzleControls";
 import PuzzleDifficultyTabs from "../features/puzzles/components/PuzzleDifficultyTabs";
 import PuzzleLimitModal from "../features/puzzles/components/PuzzleLimitModal";
@@ -19,6 +20,10 @@ function squareFromCoords(row, col) {
 function moveToUci(move) {
   if (!move) return "";
   return `${move.from}${move.to}${move.promotion || ""}`.toLowerCase();
+}
+
+function moveSquares(uci) {
+  return uci ? { from: uci.slice(0, 2), to: uci.slice(2, 4) } : null;
 }
 
 function makeGame(fen) {
@@ -56,12 +61,14 @@ function PuzzleEmptyState({ message, onRefresh, onAiGame }) {
 }
 
 export default function PuzzlesPage({ user, onBack, onNavigate }) {
-  const [difficulty, setDifficulty] = useState("beginner");
-  const [themeFilter, setThemeFilter] = useState("");
+  const [mode, setMode] = useState(() => sessionStorage.getItem("chessplay.puzzleMode") === "daily" ? "daily" : "training");
+  const [difficulty, setDifficulty] = useState(() => sessionStorage.getItem("chessplay.puzzleDifficulty") || "beginner");
+  const [themeFilter, setThemeFilter] = useState(() => sessionStorage.getItem("chessplay.puzzleTheme") || "");
   const [puzzle, setPuzzle] = useState(null);
   const [game, setGame] = useState(() => new Chess());
   const [moveIndex, setMoveIndex] = useState(1);
   const [selectedSquare, setSelectedSquare] = useState(null);
+  const [promotion, setPromotion] = useState(null);
   const [lastMove, setLastMove] = useState(null);
   const [feedback, setFeedback] = useState(null);
   const [hint, setHint] = useState(null);
@@ -72,12 +79,15 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState(null);
+  const [resultOpen, setResultOpen] = useState(false);
+  const [dailyDate, setDailyDate] = useState(null);
   const [limitModal, setLimitModal] = useState(null);
   const [emptyMessage, setEmptyMessage] = useState("");
   const [shakeBoard, setShakeBoard] = useState(false);
   const [upgradeFeature, setUpgradeFeature] = useState("");
 
   const completed = Boolean(result?.completed);
+  const busy = submitting || hintState.loading || loading;
   const hasLimit = Number.isFinite(Number(limits?.limit));
   const hasRemaining = Number.isFinite(Number(limits?.remaining));
   const remainingLabel = hasLimit && hasRemaining
@@ -94,16 +104,28 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
     return `Move ${current}/${puzzle.playerMoveCount || 1}`;
   }, [moveIndex, puzzle]);
 
+  const restorePuzzle = useCallback((next, hintLimit) => {
+    setPuzzle(next);
+    setGame(makeGame(next.fen));
+    setMoveIndex(next.moveIndex ?? 1);
+    setSelectedSquare(null);
+    setPromotion(null);
+    setLastMove(moveSquares(next.lastMove ?? next.initialMove));
+    setHint(null);
+    setHintState({ used: next.hintsUsed || 0, limit: hintLimit, loading: false });
+    setResult(next.completed ? { completed: true, learning: next.learning } : null);
+    setResultOpen(false);
+  }, []);
+
   const refreshStats = useCallback(async () => {
     try {
-      const [statsData, historyData, limitsData] = await Promise.all([
-        apiClient("/api/puzzles/stats/me", { skipAuthRefresh: true }),
-        apiClient("/api/puzzles/history/me", { skipAuthRefresh: true }),
-        apiClient("/api/puzzles/limits/me", { skipAuthRefresh: true }),
+      const [statsData, historyData] = await Promise.all([
+        apiClient("/api/puzzles/stats/me"),
+        apiClient("/api/puzzles/history/me"),
       ]);
       setStats(statsData.stats || null);
       setHistory(Array.isArray(historyData.history) ? historyData.history : []);
-      setLimits(limitsData.limits || statsData.limits || null);
+      if (statsData.limits) setLimits(statsData.limits);
     } catch {
       setStats(null);
     }
@@ -114,33 +136,34 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
     setFeedback(null);
     setHint(null);
     setResult(null);
+    setResultOpen(false);
     setSelectedSquare(null);
+    setPromotion(null);
     setEmptyMessage("");
+    setDailyDate(null);
 
     try {
       const params = new URLSearchParams({ difficulty: nextDifficulty });
-      if (themeFilter) params.set("theme", themeFilter);
+      if (mode !== "daily" && themeFilter) params.set("theme", themeFilter);
       if (options.fresh) params.set("fresh", "1");
-      const data = await apiClient(`/api/puzzles/next?${params.toString()}`, { skipAuthRefresh: true });
+      const endpoint = mode === "daily" ? "daily" : "next";
+      const data = await apiClient(`/api/puzzles/${endpoint}?${params}`);
       setLimits(data.limits || null);
+      setDailyDate(data.dailyDate || null);
       if (!data.puzzle) {
         setPuzzle(null);
-        setEmptyMessage(data.message || "Import the Lichess CC0 puzzle CSV or seed sample puzzles to begin.");
+        setEmptyMessage(data.message || "No active puzzles are available.");
         return;
       }
-      setPuzzle(data.puzzle);
-      trackEvent("puzzle_start", { difficulty: nextDifficulty, puzzleId: data.puzzle.puzzleId });
-      setGame(makeGame(data.puzzle.fen));
-      setMoveIndex(data.puzzle.moveIndex || 1);
-      setLastMove(data.puzzle.initialMove ? { from: data.puzzle.initialMove.slice(0, 2), to: data.puzzle.initialMove.slice(2, 4) } : null);
-      setHintState({ used: 0, limit: data.limits?.isPremium ? 3 : 1, loading: false });
+      restorePuzzle(data.puzzle, data.limits?.isPremium ? 3 : 1);
+      if (!data.puzzle.completed && data.puzzle.revision === 0) {
+        trackEvent("puzzle_start", { difficulty: nextDifficulty, puzzleId: data.puzzle.puzzleId });
+      }
       await refreshStats();
     } catch (error) {
       if (error.status === 402 || error.status === 429) {
         setLimitModal(error.data || { message: error.message });
         setLimits(error.data?.limits || null);
-      } else if (error.status === 404) {
-        setEmptyMessage(error.message || "Train against AI while new puzzles load.");
       } else {
         setEmptyMessage(error.message || "Puzzle service is unavailable.");
       }
@@ -148,34 +171,52 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
     } finally {
       setLoading(false);
     }
-  }, [difficulty, refreshStats, themeFilter]);
+  }, [difficulty, mode, refreshStats, restorePuzzle, themeFilter]);
 
   useEffect(() => {
+    sessionStorage.setItem("chessplay.puzzleMode", mode);
+    sessionStorage.setItem("chessplay.puzzleDifficulty", difficulty);
+    sessionStorage.setItem("chessplay.puzzleTheme", themeFilter);
     loadPuzzle(difficulty);
-  }, [difficulty, loadPuzzle]);
+  }, [difficulty, loadPuzzle, mode, themeFilter]);
 
-  const resetCurrentPuzzle = () => {
-    if (!puzzle) return;
-    setGame(makeGame(puzzle.fen));
-    setMoveIndex(puzzle.moveIndex || 1);
-    setSelectedSquare(null);
-    setLastMove(puzzle.initialMove ? { from: puzzle.initialMove.slice(0, 2), to: puzzle.initialMove.slice(2, 4) } : null);
+  const resetCurrentPuzzle = async () => {
+    if (!puzzle || busy) return;
+    setSubmitting(true);
     setFeedback(null);
-    setHint(null);
-    setResult(null);
+    try {
+      const data = await apiClient(`/api/puzzles/${puzzle.id}/reset`, {
+        method: "POST",
+        body: JSON.stringify({ moveIndex, revision: puzzle.revision }),
+      });
+      restorePuzzle(data.puzzle, hintState.limit);
+    } catch (error) {
+      if (error.data?.puzzle) restorePuzzle(error.data.puzzle, hintState.limit);
+      setFeedback({ type: "error", message: error.message });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const legalMoveFromSelection = (from, to) => {
+  const nextPuzzle = () => {
+    if (busy) return;
+    if (mode === "daily") setMode("training");
+    else loadPuzzle(difficulty, { fresh: true });
+  };
+
+  const legalMoveFromSelection = (from, to, promotionPiece) => {
     const clone = makeGame(game.fen());
-    const piece = clone.get(from);
-    const promotion = piece?.type === "p" && (to.endsWith("8") || to.endsWith("1")) ? "q" : undefined;
-    const move = clone.move({ from, to, promotion });
-    return move ? { move, clone } : null;
+    try {
+      const move = clone.move({ from, to, promotion: promotionPiece });
+      return move ? { move, clone } : null;
+    } catch {
+      return null;
+    }
   };
 
-  const submitMove = async (from, to) => {
-    if (!puzzle || completed || submitting) return;
-    const legal = legalMoveFromSelection(from, to);
+  const submitMove = async (from, to, promotionPiece) => {
+    if (!puzzle || completed || busy) return;
+    const legal = legalMoveFromSelection(from, to, promotionPiece);
     if (!legal) {
       setFeedback({ type: "error", message: "Illegal move. Try another candidate move." });
       setShakeBoard(true);
@@ -189,20 +230,20 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
     try {
       const data = await apiClient(`/api/puzzles/${puzzle.id}/submit`, {
         method: "POST",
-        body: JSON.stringify({ move: uci, moveIndex }),
-        skipAuthRefresh: true,
+        body: JSON.stringify({ move: uci, moveIndex, revision: puzzle.revision }),
       });
 
       setGame(makeGame(data.fen));
-      setLastMove(data.opponentMove
-        ? { from: data.opponentMove.slice(0, 2), to: data.opponentMove.slice(2, 4) }
-        : { from: uci.slice(0, 2), to: uci.slice(2, 4) });
+      setLastMove(moveSquares(data.lastMove));
       setMoveIndex(data.moveIndex ?? moveIndex);
+      setPuzzle((current) => ({ ...current, revision: data.revision }));
+      setHint(null);
 
       if (data.correct) {
         setFeedback({ type: "success", message: data.completed ? "Great work. Keep building pattern recognition." : data.message || "Correct. Keep calculating the line." });
         if (data.completed) {
           setResult({ completed: true, learning: data.learning });
+          setResultOpen(true);
           await refreshStats();
         }
       } else {
@@ -211,6 +252,7 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
         window.setTimeout(() => setShakeBoard(false), 360);
       }
     } catch (error) {
+      if (error.data?.puzzle) restorePuzzle(error.data.puzzle, hintState.limit);
       setFeedback({ type: "error", message: error.message || "Unable to validate that move." });
       setShakeBoard(true);
       window.setTimeout(() => setShakeBoard(false), 360);
@@ -220,7 +262,7 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
   };
 
   const handleSquareClick = (row, col) => {
-    if (!puzzle || completed || submitting) return;
+    if (!puzzle || completed || busy) return;
     const square = squareFromCoords(row, col);
     const piece = game.get(square);
     if (!selectedSquare) {
@@ -231,21 +273,25 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
       setSelectedSquare(null);
       return;
     }
+    if (game.moves({ square: selectedSquare, verbose: true }).some((move) => move.to === square && move.promotion)) {
+      setPromotion({ from: selectedSquare, to: square });
+      return;
+    }
     submitMove(selectedSquare, square);
   };
 
   const loadHint = async () => {
-    if (!puzzle || hintState.loading) return;
+    if (!puzzle || completed || busy) return;
     setHintState((current) => ({ ...current, loading: true }));
     try {
       const data = await apiClient(`/api/puzzles/${puzzle.id}/hint`, {
         method: "POST",
-        body: JSON.stringify({ moveIndex }),
-        skipAuthRefresh: true,
+        body: JSON.stringify({ moveIndex, revision: puzzle.revision }),
       });
       setHint(data.hint || null);
       setHintState({ used: data.hintsUsed || 0, limit: data.hintsLimit || 1, loading: false });
     } catch (error) {
+      if (error.data?.puzzle) restorePuzzle(error.data.puzzle, hintState.limit);
       setFeedback({ type: "error", message: error.message || "No hint is available." });
       if (error.status === 429) setUpgradeFeature("more puzzle hints");
       setHintState((current) => ({ ...current, loading: false }));
@@ -254,8 +300,13 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
 
   return (
     <main className="min-h-screen bg-[var(--color-bg-primary)] px-4 py-5 text-[var(--color-text-primary)] sm:px-6 lg:px-8">
+      {promotion && <PromotionModal turn={game.turn()} onSelect={(piece) => {
+        const { from, to } = promotion;
+        setPromotion(null);
+        submitMove(from, to, piece.toLowerCase());
+      }} />}
       <PuzzleLimitModal limit={limitModal} onClose={() => setLimitModal(null)} onUpgrade={() => onNavigate?.("pricing")} />
-      <PuzzleResultModal result={result} onClose={() => setResult(null)} onNext={() => loadPuzzle(difficulty, { fresh: true })} />
+      <PuzzleResultModal result={resultOpen ? result : null} onClose={() => setResultOpen(false)} onNext={nextPuzzle} nextLabel={mode === "daily" ? "Continue training" : "Next puzzle"} />
       <UpgradeModal open={Boolean(upgradeFeature)} feature={upgradeFeature} onClose={() => setUpgradeFeature("")} onNavigate={onNavigate} />
       <div className="mx-auto flex w-full max-w-7xl flex-col gap-6">
         <section className="rounded-[var(--radius-3xl)] border border-[var(--color-border-primary)] bg-[radial-gradient(circle_at_top_left,color-mix(in_srgb,var(--color-primary)_18%,transparent),transparent_34%),var(--color-bg-elevated)] p-5 shadow-[var(--shadow-xl)] sm:p-7">
@@ -287,7 +338,12 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
           <TrainingFocusItem label="Estimated Time" value="5 minutes" tone="info" />
         </section>
 
-        <PuzzleDifficultyTabs value={difficulty} limits={limits} onChange={setDifficulty} />
+        <div className="flex flex-wrap items-center gap-2" aria-label="Puzzle mode">
+          <Button type="button" aria-pressed={mode === "training"} disabled={busy} onClick={() => setMode("training")}>Training</Button>
+          <Button type="button" aria-pressed={mode === "daily"} disabled={busy} onClick={() => setMode("daily")}>Daily puzzle</Button>
+          {dailyDate && <span className="text-sm text-[var(--color-text-secondary)]">{dailyDate} UTC</span>}
+        </div>
+        <PuzzleDifficultyTabs value={difficulty} limits={limits} disabled={busy} onChange={setDifficulty} />
         <ErrorBanner message={feedback?.type === "error" && !puzzle ? feedback.message : ""} onRetry={() => loadPuzzle(difficulty, { fresh: true })} />
 
         {loading ? <Skeleton /> : !puzzle ? (
@@ -308,7 +364,7 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
                     {puzzle.isPremium ? <Badge tone="warning">Premium</Badge> : null}
                   </div>
                   <h2 className="mt-3 font-[var(--font-display)] text-2xl font-black">Puzzle Workspace</h2>
-                  <p className="mt-2 text-sm leading-6 text-[var(--color-text-secondary)]">{progress} · {game.turn() === "w" ? "White" : "Black"} to move</p>
+                  <p className="mt-2 text-sm leading-6 text-[var(--color-text-secondary)]">{completed ? "Solved" : `${progress} · ${game.turn() === "w" ? "White" : "Black"} to move`}</p>
                 </div>
                 <div className="rounded-[var(--radius-2xl)] bg-[var(--color-surface)] px-4 py-3 text-sm font-bold text-[var(--color-text-secondary)]">
                   {remainingLabel}
@@ -319,19 +375,21 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
                 game={game}
                 selectedSquare={selectedSquare}
                 lastMove={lastMove}
-                completed={completed || submitting}
+                completed={completed || busy}
                 shake={shakeBoard}
                 onSquareClick={handleSquareClick}
               />
 
               <PuzzleControls
-                disabled={completed || submitting}
+                disabled={completed || busy}
+                busy={busy}
                 feedback={feedback}
                 hint={hint}
                 hintState={hintState}
                 onHint={loadHint}
                 onReset={resetCurrentPuzzle}
-                onNext={() => loadPuzzle(difficulty, { fresh: true })}
+                onNext={nextPuzzle}
+                nextLabel={mode === "daily" ? "Continue training" : "Next puzzle"}
               />
             </Card>
 
@@ -366,6 +424,7 @@ export default function PuzzlesPage({ user, onBack, onNavigate }) {
                     Theme filter
                     <select
                       value={themeFilter}
+                      disabled={busy || mode === "daily"}
                       onChange={(event) => setThemeFilter(event.target.value)}
                       className="ds-focus mt-2 w-full rounded-[var(--radius-xl)] border border-[var(--color-border-primary)] bg-[var(--color-bg-elevated)] px-3 py-3 text-sm font-bold text-[var(--color-text-primary)] outline-none"
                     >
