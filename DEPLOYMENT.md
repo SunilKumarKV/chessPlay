@@ -14,6 +14,8 @@ ChessPlay is designed to deploy seamlessly onto serverless and containerized clo
 - **Backend App**: Deployed on **Render** (or Web Service platforms) as a persistent Node.js service (critical for Socket.IO connections).
 - **Database**: Provisioned PostgreSQL instance (Supabase, Neon, or Render Postgres).
 
+Run multiplayer on a single backend instance connected to PostgreSQL. Apply migrations before starting the service. A restart restores rooms created with live match persistence. Timed games continue counting down during downtime, and players can rejoin using their existing room code. Lobby queue entries and room chat live in the server process. Connected clients can requeue after reconnecting.
+
 ---
 
 ## Deployment Configuration

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { io } from "socket.io-client";
 import { BACKEND_URL, SOCKET_URL } from "../../../config/runtime";
+import { apiClient } from "../../../services/apiClient";
 import { useSoundEffects } from "./useSoundEffects";
 
 const STORED_ROOM_ID_KEY = "chessPlay.roomId";
@@ -46,6 +47,7 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
   const enabled = options?.enabled !== false;
   const playerColorRef = useRef(null);
   const roomIdRef = useRef(null);
+  const pendingSearchRef = useRef(null);
 
   useEffect(() => {
     soundRef.current = sound;
@@ -131,17 +133,29 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
       });
       socketRef.current = newSocket;
 
-    newSocket.on("connect", () => {
+    newSocket.on("connect", async () => {
       setIsConnected(true);
       setConnectionStatus("connected");
       setError(null);
 
       const storedRoomId = sessionStorage.getItem(STORED_ROOM_ID_KEY);
-      const storedPlayerColor = sessionStorage.getItem(STORED_PLAYER_COLOR_KEY);
-      if (storedRoomId && storedPlayerColor) {
-        newSocket.emit("rejoinRoom", {
-          roomId: storedRoomId,
-        });
+      if (storedRoomId) {
+        newSocket.emit("rejoinRoom", { roomId: storedRoomId });
+        return;
+      }
+
+      try {
+        const { activeRoom } = await apiClient("/api/games/active-room");
+        if (!isMounted || !newSocket.connected || roomIdRef.current) return;
+        if (activeRoom) {
+          newSocket.emit("rejoinRoom", { roomId: activeRoom.roomId });
+          return;
+        }
+      } catch {
+        // Room discovery is optional when opening the lobby.
+      }
+      if (isMounted && newSocket.connected && !roomIdRef.current && pendingSearchRef.current) {
+        newSocket.emit("joinQueue", pendingSearchRef.current);
       }
     });
 
@@ -181,6 +195,8 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
       newSocket.on("pong", () => setError(null));
 
     newSocket.on("roomCreated", (data) => {
+      pendingSearchRef.current = null;
+      setIsSearching(false);
       updateRoomId(data.roomId);
       setGameState(data.gameState);
       setChatMessages(data.chatHistory || []);
@@ -193,6 +209,8 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
     });
 
     newSocket.on("joinedRoom", (data) => {
+      pendingSearchRef.current = null;
+      setIsSearching(false);
       updateRoomId(data.roomId);
       setGameState(data.gameState);
       setIsSpectating(false);
@@ -210,12 +228,15 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
     });
 
     newSocket.on("rejoinedRoom", (data) => {
+      pendingSearchRef.current = null;
+      setIsSearching(false);
       updateRoomId(data.roomId);
       setGameState(data.gameState);
       setIsSpectating(false);
       updatePlayerColor(data.color);
-      rememberRoom(data.roomId, data.color);
-      setIsMyTurn(data.gameState.turn === data.color);
+      if (["playing", "check"].includes(data.gameState.status)) rememberRoom(data.roomId, data.color);
+      else forgetRoom();
+      setIsMyTurn(["playing", "check"].includes(data.gameState.status) && data.gameState.turn === data.color);
       setChatMessages(data.chatHistory || []);
 
       const opponentPlayer =
@@ -227,6 +248,8 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
     });
 
     newSocket.on("matchFound", (data) => {
+      pendingSearchRef.current = null;
+      setIsSearching(false);
       updateRoomId(data.roomId);
       setGameState(data.gameState);
       setIsSpectating(false);
@@ -234,7 +257,6 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
       rememberRoom(data.roomId, data.color);
       setIsMyTurn(data.gameState.turn === data.color);
       setChatMessages(data.chatHistory || []);
-      setIsSearching(false);
 
       const opponentPlayer =
         data.color === "w"
@@ -263,6 +285,7 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
     });
 
     newSocket.on("queueLeft", (data) => {
+      pendingSearchRef.current = null;
       setIsSearching(false);
       setQueueSize(data.queueSize || 0);
     });
@@ -296,7 +319,9 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
 
     newSocket.on("moveMade", (data) => {
       setGameState(data.gameState);
-      setIsMyTurn(data.gameState.turn === playerColorRef.current);
+      const playable = ["playing", "check"].includes(data.gameState.status);
+      setIsMyTurn(playable && data.gameState.turn === playerColorRef.current);
+      if (!playable) forgetRoom();
       setDrawOffered(false);
       setDrawOfferedBy(null);
 
@@ -321,6 +346,24 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
       if (DRAW_STATUSES.has(data.gameState.status)) {
         soundRef.current.stalemate();
       }
+    });
+
+    newSocket.on("gameTimedOut", ({ gameState, winnerColor }) => {
+      setGameState(gameState);
+      setIsMyTurn(false);
+      setDrawOffered(false);
+      setDrawOfferedBy(null);
+      forgetRoom();
+      soundRef.current.gameEnd(winnerColor === playerColorRef.current);
+    });
+
+    newSocket.on("roomUnavailable", ({ message }) => {
+      forgetRoom();
+      updateRoomId(null);
+      updatePlayerColor(null);
+      setGameState(null);
+      setIsMyTurn(false);
+      setError(message);
     });
 
     newSocket.on("playerResigned", (data) => {
@@ -373,6 +416,7 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
       setDrawOfferedBy(null);
       setIsMyTurn(false);
       soundRef.current.stalemate();
+      forgetRoom();
     });
 
     newSocket.on("drawDeclined", () => {
@@ -433,9 +477,9 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
   }, []);
 
   const createRoom = useCallback(
-    (playerName) => {
+    (playerName, timeControlIndex) => {
       if (socketRef.current && isConnected) {
-        socketRef.current.emit("createRoom", { playerName });
+        socketRef.current.emit("createRoom", { playerName, timeControlIndex });
       } else {
         setError("Connect to the multiplayer server before creating a room.");
       }
@@ -525,14 +569,16 @@ export function useMultiplayerChess(serverUrl = null, soundEnabled = true, optio
   const joinQueue = useCallback(
     (playerName, options = {}) => {
       if (socketRef.current && isConnected) {
+        pendingSearchRef.current = { playerName, ...options };
         setIsSearching(true);
-        socketRef.current.emit("joinQueue", { playerName, ...options });
+        socketRef.current.emit("joinQueue", pendingSearchRef.current);
       }
     },
     [isConnected],
   );
 
   const leaveQueue = useCallback(() => {
+    pendingSearchRef.current = null;
     if (socketRef.current && isConnected) {
       socketRef.current.emit("leaveQueue");
     }

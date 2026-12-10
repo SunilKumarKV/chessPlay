@@ -228,7 +228,7 @@ export default function MultiplayerChess({ onBack, onNavigate }) {
                 <label className="mt-4 block text-sm font-bold text-slate-300">Your Name
                   <input value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Enter your name" className="mt-2 w-full rounded-xl border border-white/10 bg-black/30 px-3 py-3 text-white outline-none focus:border-[#81b64c]" />
                 </label>
-                <button onClick={() => { createRoom(playerNameForRoom); setUiNotice({ tone: "success", message: "Room request sent. Share the room code after it appears." }); }} disabled={!isConnected || !playerNameForRoom} className="mt-4 w-full rounded-xl bg-[#81b64c] px-4 py-3 font-black text-[#07100a] hover:bg-[#93c85f] disabled:bg-slate-700 disabled:text-slate-400">Host Private Room</button>
+                <button onClick={() => { createRoom(playerNameForRoom, selectedTimeControlIndex); setUiNotice({ tone: "success", message: "Room request sent. Share the room code after it appears." }); }} disabled={!isConnected || !playerNameForRoom} className="mt-4 w-full rounded-xl bg-[#81b64c] px-4 py-3 font-black text-[#07100a] hover:bg-[#93c85f] disabled:bg-slate-700 disabled:text-slate-400">Host Private Room</button>
                 <label className="mt-4 block text-sm font-bold text-slate-300">Room Code
                   <input value={roomCode} onChange={(e) => setRoomCode(e.target.value.toUpperCase())} placeholder="ABC123" maxLength={6} className="mt-2 w-full rounded-xl border border-white/10 bg-black/30 px-3 py-3 text-white outline-none focus:border-amber-300" />
                 </label>
@@ -265,7 +265,6 @@ export default function MultiplayerChess({ onBack, onNavigate }) {
     return (
       <MultiplayerGameScreen
         onBack={onBack}
-        timeControlIdx={selectedTimeControlIndex}
         playerName={playerName}
         roomId={roomId}
         playerColor={playerColor}

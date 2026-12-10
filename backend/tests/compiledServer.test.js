@@ -13,7 +13,7 @@ after(() => require('../dist/lib/prisma').disconnectPrisma());
 
 const accessSecret = 'integration-test-access-secret-1234567890';
 
-async function startServer(t, env = {}) {
+async function startServer(t, env = {}, onChild) {
   assert.ok(process.env.DATABASE_URL, 'Set DATABASE_URL to a migrated test database');
   const listener = net.createServer().listen(0, '127.0.0.1');
   await once(listener, 'listening');
@@ -37,6 +37,7 @@ async function startServer(t, env = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
+  onChild?.(child);
   let log = '';
   for (const stream of [child.stdout, child.stderr]) {
     stream.setEncoding('utf8');
@@ -280,4 +281,155 @@ test('two players finish a match with one result, replayable moves and one ratin
   const afterDraw = await gameRequest(`/leaderboard?search=${white.user.username}`, white.socketToken);
   assert.equal(afterDraw.leaderboard[0].gamesPlayed, 2);
   assert.equal(afterDraw.leaderboard[0].draws, 1);
+});
+
+test('a timed match survives disconnect and restart, and an expired clock is finalized once', async (t) => {
+  const { io } = require('../../frontend/node_modules/socket.io-client');
+  const { prisma } = require('../dist/lib/prisma');
+  let child;
+  const start = () => startServer(t, { EMAIL_OTP_ENABLED: 'false' }, (process) => { child = process; });
+  let baseURL = await start();
+  const sessions = await Promise.all([account(), account()].map(async (credentials) => {
+    const response = await request(baseURL, '/register', { body: credentials });
+    assert.equal(response.status, 201);
+    return response.json();
+  }));
+  const [white, black] = sessions;
+  t.after(() => prisma.documentRecord.deleteMany({ where: { id: { in: sessions.map(({ user }) => user.id) } } }));
+
+  const event = (socket, name) => once(socket, name, { signal: AbortSignal.timeout(5000) }).then(([payload]) => payload);
+  async function connect({ socketToken }) {
+    const socket = io(baseURL, {
+      autoConnect: false,
+      auth: { accessToken: socketToken },
+      extraHeaders: { Origin: frontendOrigin },
+      transports: ['websocket'],
+      reconnection: false,
+    });
+    t.after(() => socket.disconnect());
+    const ready = event(socket, 'connect');
+    socket.connect();
+    await ready;
+    return socket;
+  }
+  let [whiteSocket, blackSocket] = await Promise.all(sessions.map(connect));
+
+  const created = event(whiteSocket, 'roomCreated');
+  whiteSocket.emit('createRoom', { playerName: white.user.username, timeControlIndex: 1 });
+  const { roomId, gameState } = await created;
+  const { gameId } = gameState;
+  t.after(() => prisma.documentRecord.delete({ where: { id: gameId } }));
+  assert.equal(gameState.clock.runningSince, null);
+  const joined = event(blackSocket, 'joinedRoom');
+  const announced = event(whiteSocket, 'playerJoined');
+  blackSocket.emit('joinRoom', { roomId, playerName: black.user.username });
+  const initial = (await joined).gameState.clock;
+  assert.equal(initial.activeColor, 'w');
+  await announced;
+
+  async function move(socket, fromRow, fromCol, toRow, toCol, promotion) {
+    const delivered = [whiteSocket, blackSocket].map((client) => event(client, 'moveMade'));
+    socket.emit('makeMove', { fromRow, fromCol, toRow, toCol, promotion });
+    return (await Promise.all(delivered))[0].gameState;
+  }
+  const afterWhite = await move(whiteSocket, 6, 4, 4, 4);
+  assert.equal(afterWhite.clock.activeColor, 'b');
+  assert.equal(afterWhite.clock.remainingMs.w, 121_000 - (afterWhite.clock.runningSince - initial.runningSince));
+
+  const disconnected = event(whiteSocket, 'playerDisconnected');
+  blackSocket.disconnect();
+  assert.equal((await disconnected).color, 'b');
+  blackSocket = await connect(black);
+  const rejoin = async (socket) => {
+    const message = event(socket, 'rejoinedRoom');
+    socket.emit('rejoinRoom', { roomId });
+    return message;
+  };
+  assert.deepEqual((await rejoin(blackSocket)).gameState.clock, afterWhite.clock);
+
+  async function stop() {
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+  }
+  await stop();
+  baseURL = await start();
+  const discovery = await request(baseURL, '/active-room', { token: white.socketToken, prefix: '/api/games' });
+  assert.equal((await discovery.json()).activeRoom.roomId, roomId);
+  [whiteSocket, blackSocket] = await Promise.all(sessions.map(connect));
+  const recovered = (await rejoin(whiteSocket)).gameState;
+  assert.equal(recovered.gameId, gameId);
+  assert.deepEqual(recovered.board, afterWhite.board);
+  assert.deepEqual(recovered.moveHistory, afterWhite.moveHistory);
+  assert.deepEqual(recovered.clock, afterWhite.clock);
+  assert.equal((await rejoin(blackSocket)).color, 'b');
+
+  const afterBlack = await move(blackSocket, 1, 4, 3, 4);
+  assert.equal(afterBlack.clock.activeColor, 'w');
+  assert.equal(afterBlack.moveHistory.length, 2);
+  await stop();
+  const { data } = await prisma.documentRecord.findUniqueOrThrow({ where: { id: gameId } });
+  data.live.clock.runningSince = Date.now() - data.live.clock.remainingMs.w - 1000;
+  await prisma.documentRecord.update({ where: { id: gameId }, data: { data } });
+  baseURL = await start();
+  [whiteSocket, blackSocket] = await Promise.all(sessions.map(connect));
+  const [whiteResult, blackResult] = await Promise.all([rejoin(whiteSocket), rejoin(blackSocket)]);
+  for (const { gameState: final } of [whiteResult, blackResult]) {
+    assert.equal(final.status, 'timeout');
+    assert.equal(final.winnerColor, 'b');
+    assert.equal(final.clock.remainingMs.w, 0);
+    assert.equal(final.moveHistory.length, 2);
+  }
+  const completed = await prisma.documentRecord.findUniqueOrThrow({ where: { id: gameId } });
+  assert.equal(completed.data.result, 'black');
+  const users = await prisma.documentRecord.findMany({ where: { id: { in: sessions.map(({ user }) => user.id) } } });
+  assert.deepEqual(users.map(({ data: player }) => player.gamesPlayed), [1, 1]);
+
+  async function leaveFinishedRoom() {
+    const left = [whiteSocket, blackSocket].map((socket) => event(socket, 'leftRoom'));
+    whiteSocket.emit('leaveRoom');
+    blackSocket.emit('leaveRoom');
+    await Promise.all(left);
+  }
+  async function createUntimedRoom() {
+    const roomCreated = event(whiteSocket, 'roomCreated');
+    whiteSocket.emit('createRoom', { playerName: white.user.username, timeControlIndex: 7 });
+    const room = await roomCreated;
+    t.after(() => prisma.documentRecord.delete({ where: { id: room.gameState.gameId } }));
+    const events = [event(blackSocket, 'joinedRoom'), event(whiteSocket, 'playerJoined')];
+    blackSocket.emit('joinRoom', { roomId: room.roomId, playerName: black.user.username });
+    await Promise.all(events);
+    return room;
+  }
+
+  await leaveFinishedRoom();
+  const promotionGame = await createUntimedRoom();
+  await move(whiteSocket, 6, 0, 4, 0); // a4
+  await move(blackSocket, 1, 7, 3, 7); // h5
+  await move(whiteSocket, 4, 0, 3, 0); // a5
+  await move(blackSocket, 3, 7, 4, 7); // h4
+  await move(whiteSocket, 3, 0, 2, 0); // a6
+  await move(blackSocket, 4, 7, 5, 7); // h3
+  await move(whiteSocket, 2, 0, 1, 1); // axb7
+  await move(blackSocket, 5, 7, 6, 6); // hxg2
+  const promoted = await move(whiteSocket, 1, 1, 0, 0, 'n'); // bxa8=N
+  assert.equal(promoted.board[0][0], 'wN');
+  const offered = event(whiteSocket, 'drawOffer');
+  blackSocket.emit('drawOffer');
+  await offered;
+  const drawn = event(blackSocket, 'drawAccepted');
+  whiteSocket.emit('drawAccepted');
+  assert.equal((await drawn).gameState.status, 'draw');
+  const promotionRecord = await prisma.documentRecord.findUniqueOrThrow({ where: { id: promotionGame.gameState.gameId } });
+  assert.equal(promotionRecord.data.moves.at(-1).promotion, 'n');
+  assert.equal(promotionRecord.data.live.board[0][0], 'wN');
+
+  await leaveFinishedRoom();
+  await createUntimedRoom();
+  const resigned = event(whiteSocket, 'playerResigned');
+  blackSocket.emit('resign');
+  const result = await resigned;
+  assert.equal(result.winnerColor, 'w');
+  assert.equal(result.gameState.status, 'resigned');
+
 });
