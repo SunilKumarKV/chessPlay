@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma";
 import { computeRating, expectedScore } from "../utils/elo";
@@ -33,13 +34,27 @@ export function createHistoryGame(data: Prisma.InputJsonObject) {
   });
 }
 
-export async function seatPlayer(gameId: string, color: "w" | "b", userId: string) {
+export async function createLiveRoom(data: Prisma.InputJsonObject) {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const roomId = Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join("");
+    try {
+      const game = await createHistoryGame({ ...data, roomId, type: "multiplayer" });
+      return { gameId: game.id, roomId };
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") throw error;
+    }
+  }
+  throw new Error("Unable to allocate a room code");
+}
+
+export async function seatPlayer(gameId: string, color: "w" | "b", userId: string, live?: Prisma.InputJsonObject) {
   return prisma.$transaction(async (tx) => {
     const data = await lockGame(tx, gameId);
     if (!data || data.result !== "ongoing") return false;
     const side = color === "w" ? "whitePlayer" : "blackPlayer";
     if (data[side]) return false;
-    await tx.documentRecord.update({ where: { id: gameId }, data: { data: { ...data, [side]: userId } } });
+    await tx.documentRecord.update({ where: { id: gameId }, data: { data: { ...data, [side]: userId, ...(live ? { live } : {}) } } });
     return true;
   });
 }
@@ -79,7 +94,12 @@ async function applyOnlineStats(tx: Prisma.TransactionClient, data: GameData, re
   }
 }
 
-export async function saveOnlineGame(gameId: string, move?: GameMove, finish?: { result: Outcome; status: string }) {
+export async function saveOnlineGame(
+  gameId: string,
+  move?: GameMove,
+  finish?: { result: Outcome; status: string },
+  live?: Prisma.InputJsonObject,
+) {
   return prisma.$transaction(async (tx) => {
     const data = await lockGame(tx, gameId);
     if (!data || data.result !== "ongoing" || !data.whitePlayer || !data.blackPlayer) return false;
@@ -89,9 +109,37 @@ export async function saveOnlineGame(gameId: string, move?: GameMove, finish?: {
       winner: finish.result === "white" ? data.whitePlayer : finish.result === "black" ? data.blackPlayer : null,
       endTime: new Date().toISOString(),
     } : {};
-    await tx.documentRecord.update({ where: { id: gameId }, data: { data: { ...data, moves, ...finalFields } } });
+    await tx.documentRecord.update({ where: { id: gameId }, data: { data: { ...data, moves, ...finalFields, ...(live ? { live } : {}) } } });
     if (finish) await applyOnlineStats(tx, data, finish.result);
     return true;
+  });
+}
+
+export async function updateLiveRoom(gameId: string, live: Prisma.InputJsonObject, closeWaiting = false) {
+  return prisma.$transaction(async (tx) => {
+    const data = await lockGame(tx, gameId);
+    if (!data || data.result !== "ongoing" || (closeWaiting && data.blackPlayer)) return false;
+    await tx.documentRecord.update({
+      where: { id: gameId },
+      data: { data: { ...data, live, ...(closeWaiting ? { result: "cancelled" } : {}) } },
+    });
+    return true;
+  });
+}
+
+export function loadLiveRooms(roomId?: string) {
+  return prisma.documentRecord.findMany({
+    where: {
+      collection: "Game",
+      AND: [
+        { data: { path: ["live"], not: Prisma.AnyNull } },
+        roomId
+          ? { data: { path: ["roomId"], equals: roomId } }
+          : { data: { path: ["result"], equals: "ongoing" } },
+      ],
+    },
+    orderBy: { createdAt: "desc" },
+    ...(roomId ? { take: 1 } : {}),
   });
 }
 

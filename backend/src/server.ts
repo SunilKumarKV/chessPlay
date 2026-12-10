@@ -87,7 +87,9 @@ import messageRoutes from "./routes/messages";
 import settingsRoutes from "./routes/settings";
 import profileRoutes from "./routes/profile";
 import User from "./models/User";
-import { createHistoryGame, saveOnlineGame, seatPlayer } from "./repositories/gameHistoryRepository";
+import { createLiveRoom, loadLiveRooms, saveOnlineGame, seatPlayer, updateLiveRoom } from "./repositories/gameHistoryRepository";
+import { clockDeadline, createMatchClock, startMatchClock, updateMatchClock } from "./liveMatchClock";
+import { snapshotRoom } from "./repositories/liveMatchState";
 import { setActiveSocketState } from "./activeRooms";
 import Conversation from "./models/Conversation";
 
@@ -288,6 +290,8 @@ io.use(async (socket, next) => {
 const rooms = new Map();
 setActiveSocketState({ rooms });
 const roomWrites = new Map();
+const clockTimers = new Map();
+let shuttingDown = false;
 
 function queueRoomWrite(roomId, action) {
   if (!roomId) return action();
@@ -372,22 +376,6 @@ app.use(hpp());
 if (process.env.NODE_ENV === "production") {
   app.use(morgan("combined"));
 }
-
-checkDatabase()
-  .then((status) => {
-    if (status.ok) {
-      logger.info("Connected to PostgreSQL with Prisma");
-      return;
-    }
-    const message = `PostgreSQL connection unavailable: ${status.message}`;
-    if (isProduction) fatalConfigError(message);
-    logger.warn(message);
-  })
-  .catch((err) => {
-    captureException(err, { area: "postgres" });
-    if (isProduction) fatalConfigError("PostgreSQL connection failed.");
-    logger.error("PostgreSQL connection error", err);
-  });
 
 // Routes
 app.use("/api/auth", authRoutes);
@@ -569,8 +557,83 @@ function cleanupSpectator(socketId, leaveSocketRoom = false) {
   emitSpectatorCount(roomId);
 }
 
+function restoreRoom(record) {
+  const { live, roomId, result } = record.data;
+  if (!live?.clock || !live.players || result === "cancelled") return null;
+  const state = { ...live, gameId: record.id, chatHistory: [] };
+  for (const slot of Object.values(state.players)) {
+    slot.id = null;
+    slot.disconnected = Boolean(slot.userId);
+  }
+  rooms.set(roomId, state);
+  scheduleClock(roomId);
+  return state;
+}
+
+function scheduleClock(roomId, minimumDelay = 0) {
+  clearTimeout(clockTimers.get(roomId));
+  clockTimers.delete(roomId);
+  const room = rooms.get(roomId);
+  if (!room || !isPlayableStatus(room.status) || shuttingDown) return;
+  const deadline = clockDeadline(room.clock);
+  if (deadline === null) return;
+  clockTimers.set(roomId, setTimeout(() => {
+    queueRoomWrite(roomId, async () => {
+      if (deadline > Date.now()) scheduleClock(roomId);
+      else await expireClock(roomId);
+    }).catch((error) => {
+      logger.error("Could not record match timeout", error);
+      scheduleClock(roomId, 1000);
+    });
+  }, Math.max(minimumDelay, deadline - Date.now())));
+}
+
+async function finishRoom(roomId, status, winnerColor, now = Date.now()) {
+  const room = rooms.get(roomId);
+  if (!room || !isPlayableStatus(room.status)) return false;
+  const result = winnerColor === "w" ? "white" : winnerColor === "b" ? "black" : "draw";
+  const next = { ...room, status, winnerColor, clock: updateMatchClock(room.clock, now, null) };
+  if (!await saveOnlineGame(room.gameId, undefined, { result, status }, snapshotRoom(next))) return false;
+  Object.assign(room, next, { clockServerNow: Date.now() });
+  scheduleClock(roomId);
+  clearReconnectTimer(roomId, "w");
+  clearReconnectTimer(roomId, "b");
+  return true;
+}
+
+async function expireClock(roomId, now = Date.now()) {
+  const room = rooms.get(roomId);
+  if (!room || !isPlayableStatus(room.status)) return false;
+  const deadline = clockDeadline(room.clock);
+  if (deadline === null || deadline > now) return false;
+  const winnerColor = opponent(room.clock.activeColor);
+  if (!await finishRoom(roomId, "timeout", winnerColor, now)) return false;
+  io.to(roomId).emit("gameTimedOut", { winnerColor, gameState: room });
+  return true;
+}
+
+function scheduleReconnect(roomId, color, minimumDelay = 0) {
+  clearReconnectTimer(roomId, color);
+  const room = rooms.get(roomId);
+  if (!room || !isPlayableStatus(room.status) || shuttingDown) return;
+  const slot = room.players[color];
+  if (!slot.disconnected || !slot.reconnectBy || !room.players[opponent(color)].id) return;
+
+  const key = getReconnectKey(roomId, color);
+  const timer = setTimeout(() => {
+    reconnectionTimers.delete(key);
+    queueRoomWrite(roomId, async () => {
+      if (slot.reconnectBy > Date.now()) scheduleReconnect(roomId, color);
+      else await awardAbandonmentWin(roomId, color);
+    }).catch((error) => {
+      logger.error("Could not record match abandonment", error);
+      scheduleReconnect(roomId, color, 1000);
+    });
+  }, Math.max(minimumDelay, slot.reconnectBy - Date.now()));
+  reconnectionTimers.set(key, timer);
+}
+
 async function createMatchRoom(playerA, playerB) {
-  const roomId = Math.random().toString(36).substring(2, 8).toUpperCase();
   const [whitePlayer, blackPlayer] =
     Math.random() < 0.5 ? [playerA, playerB] : [playerB, playerA];
 
@@ -588,19 +651,21 @@ async function createMatchRoom(playerA, playerB) {
   gameState.players.b.userId = blackPlayer.userId;
   gameState.players.b.disconnected = false;
 
-  const game = await createHistoryGame({
-    whitePlayer: whitePlayer.userId,
-    blackPlayer: blackPlayer.userId,
-    roomId,
-    type: "multiplayer",
-  });
-
   gameState.matchmaking = {
     mode: whitePlayer.mode || blackPlayer.mode || "casual",
-    timeControlIndex: Number.isInteger(whitePlayer.timeControlIndex) ? whitePlayer.timeControlIndex : blackPlayer.timeControlIndex,
+    timeControlIndex: whitePlayer.timeControlIndex ?? blackPlayer.timeControlIndex ?? 7,
   };
+  gameState.clock = createMatchClock(gameState.matchmaking.timeControlIndex, Date.now());
+  const { gameId, roomId } = await createLiveRoom({
+    whitePlayer: whitePlayer.userId,
+    blackPlayer: blackPlayer.userId,
+    live: snapshotRoom(gameState),
+  });
 
-  rooms.set(roomId, { ...gameState, gameId: game.id });
+  gameState.gameId = gameId;
+  gameState.clockServerNow = Date.now();
+  rooms.set(roomId, gameState);
+  scheduleClock(roomId);
 
   players.set(whiteSocket.id, {
     roomId,
@@ -640,34 +705,17 @@ async function createMatchRoom(playerA, playerB) {
 }
 
 async function awardAbandonmentWin(roomId, abandonedColor) {
-  const roomData = rooms.get(roomId);
-  if (!roomData) return;
-  if (!isPlayableStatus(roomData.status)) return;
-
+  const room = rooms.get(roomId);
+  if (!room || !isPlayableStatus(room.status)) return;
   const winnerColor = opponent(abandonedColor);
-  const loserSlot = roomData.players[abandonedColor];
-  if (!loserSlot.disconnected || loserSlot.id || !roomData.players[winnerColor].userId) return;
-
-  try {
-    const saved = await saveOnlineGame(roomData.gameId, undefined, {
-      result: winnerColor === "w" ? "white" : "black",
-      status: "abandoned",
-    });
-    if (!saved) return;
-  } catch (error) {
-    console.error("Abandonment update error:", error);
-    return;
-  }
-
-  roomData.status = "abandoned";
-  roomData.turn = abandonedColor;
-  loserSlot.userId = null;
-  loserSlot.disconnected = false;
-
+  const loser = room.players[abandonedColor];
+  if (!loser.disconnected || !loser.reconnectBy || loser.reconnectBy > Date.now() || !room.players[winnerColor].id) return;
+  if (await expireClock(roomId)) return;
+  if (!await finishRoom(roomId, "abandoned", winnerColor)) return;
   io.to(roomId).emit("playerAbandoned", {
     color: abandonedColor,
     winnerColor,
-    gameState: roomData,
+    gameState: room,
   });
 }
 app.set("disconnectUserSockets", (userId) => io.in(`user:${userId}`).disconnectSockets(true));
@@ -742,8 +790,10 @@ io.on("connection", (socket) => {
   const onRoomWrite = (event, action) => {
     onSafe(event, (...args) => {
       const roomId = players.get(socket.id)?.roomId;
-      return queueRoomWrite(roomId, () => {
-        if (roomId === players.get(socket.id)?.roomId) return action(...args);
+      return queueRoomWrite(roomId, async () => {
+        if (roomId !== players.get(socket.id)?.roomId) return;
+        await expireClock(roomId);
+        return action(...args);
       });
     });
   };
@@ -754,7 +804,6 @@ io.on("connection", (socket) => {
       removeFromQueue(socket.id);
       cleanupSpectator(socket.id, true);
       const playerName = safePlayerName(data?.playerName, socket.user.username);
-      const roomId = Math.random().toString(36).substring(2, 8).toUpperCase();
 
       const gameState = createInitialGameState();
       gameState.players.w.id = socket.id;
@@ -762,14 +811,16 @@ io.on("connection", (socket) => {
       gameState.players.w.userId = socket.user._id;
       gameState.players.w.disconnected = false;
 
+      gameState.clock = createMatchClock(data?.timeControlIndex);
       // Create game document
-      const game = await createHistoryGame({
+      const { gameId, roomId } = await createLiveRoom({
         whitePlayer: socket.user._id,
-        roomId,
-        type: "multiplayer",
+        live: snapshotRoom(gameState),
       });
 
-      rooms.set(roomId, { ...gameState, gameId: game.id });
+      gameState.gameId = gameId;
+      gameState.clockServerNow = Date.now();
+      rooms.set(roomId, gameState);
       players.set(socket.id, {
         roomId,
         color: "w",
@@ -791,7 +842,7 @@ io.on("connection", (socket) => {
   });
 
   // Join an existing room
-  onSafe("joinRoom", async (data) => {
+  onSafe("joinRoom", (data) => queueRoomWrite(normalizeRoomCode(data?.roomId), async () => {
     try {
       removeFromQueue(socket.id);
       cleanupSpectator(socket.id, true);
@@ -827,16 +878,26 @@ io.on("connection", (socket) => {
         color = "w";
       }
 
-      if (!await seatPlayer(roomData.gameId, color, socket.user._id)) {
+      const now = Date.now();
+      const next = {
+        ...gameState,
+        players: { ...gameState.players, [color]: {
+          id: socket.id, name: playerName, userId: socket.user._id, disconnected: false, reconnectBy: null,
+        } },
+        clock: startMatchClock(gameState.clock, now),
+      };
+      const otherColor = opponent(color);
+      const other = next.players[otherColor];
+      if (other.disconnected && !other.reconnectBy) {
+        next.players[otherColor] = { ...other, reconnectBy: now + RECONNECTION_GRACE_MS };
+      }
+      if (!await seatPlayer(roomData.gameId, color, socket.user._id, snapshotRoom(next))) {
         socket.emit("serverError", { message: "Room is full or game has ended" });
         return;
       }
-
-      gameState.players[color].id = socket.id;
-      gameState.players[color].name = playerName;
-      gameState.players[color].userId = socket.user._id;
-      gameState.players[color].disconnected = false;
-      clearReconnectTimer(normalizedRoomId, color);
+      Object.assign(gameState, next, { clockServerNow: Date.now() });
+      scheduleClock(normalizedRoomId);
+      scheduleReconnect(normalizedRoomId, otherColor);
 
       players.set(socket.id, {
         roomId: normalizedRoomId,
@@ -865,7 +926,7 @@ io.on("connection", (socket) => {
       console.error("Join room error:", error);
       socket.emit("serverError", { message: "Failed to join room" });
     }
-  });
+  }));
 
   onSafe("spectateRoom", (data = {}) => {
     try {
@@ -899,6 +960,7 @@ io.on("connection", (socket) => {
       }
       spectators.get(roomId).add(socket.id);
 
+      roomData.clockServerNow = Date.now();
       socket.emit("spectatedRoom", {
         roomId,
         gameState: roomData,
@@ -912,7 +974,7 @@ io.on("connection", (socket) => {
     }
   });
 
-  onSafe("rejoinRoom", async (data) => {
+  onSafe("rejoinRoom", (data) => queueRoomWrite(normalizeRoomCode(data?.roomId), async () => {
     try {
       removeFromQueue(socket.id);
       cleanupSpectator(socket.id, true);
@@ -928,38 +990,50 @@ io.on("connection", (socket) => {
         return;
       }
 
-      const roomData = rooms.get(roomId);
+      const [stored] = rooms.has(roomId) ? [] : await loadLiveRooms(roomId);
+      const roomData = rooms.get(roomId) || (stored && restoreRoom(stored));
       if (!roomData) {
-        socket.emit("serverError", { message: "Room not found" });
+        socket.emit("roomUnavailable", { message: "Room not found" });
         return;
       }
 
-      const color = ["w", "b"].find(
-        (candidate) =>
-          String(roomData.players[candidate].userId) === String(user._id),
-      );
-
+      const color = ["w", "b"].find((side) => roomData.players[side].userId === user._id);
       if (!color) {
-        socket.emit("serverError", { message: "Player is not in this room" });
+        socket.emit("roomUnavailable", { message: "Player is not in this room" });
         return;
       }
 
+      await expireClock(roomId);
+      if (!socket.connected) return;
       const playerSlot = roomData.players[color];
-      if (playerSlot.id && playerSlot.id !== socket.id) {
-        players.delete(playerSlot.id);
+      const oldSocket = playerSlot.id;
+      const otherColor = opponent(color);
+      const other = roomData.players[otherColor];
+      const next = {
+        ...roomData,
+        players: { ...roomData.players, [color]: {
+          ...playerSlot, id: socket.id, disconnected: false, reconnectBy: null,
+        } },
+      };
+      if (isPlayableStatus(roomData.status)) {
+        if (other.disconnected && !other.reconnectBy) {
+          next.players[otherColor] = { ...other, reconnectBy: Date.now() + RECONNECTION_GRACE_MS };
+        }
+        if (!await updateLiveRoom(roomData.gameId, snapshotRoom(next))) return;
       }
-
-      playerSlot.id = socket.id;
-      playerSlot.name = playerSlot.name || user.username;
-      playerSlot.userId = user._id;
-      playerSlot.disconnected = false;
-
+      if (!socket.connected) return;
+      Object.assign(roomData, next, { clockServerNow: Date.now() });
+      if (oldSocket && oldSocket !== socket.id) {
+        players.delete(oldSocket);
+        io.sockets.sockets.get(oldSocket)?.leave(roomId);
+      }
       clearReconnectTimer(roomId, color);
+      scheduleReconnect(roomId, otherColor);
 
       players.set(socket.id, {
         roomId,
         color,
-        playerName: playerSlot.name,
+        playerName: roomData.players[color].name,
         userId: user._id,
       });
       socket.join(roomId);
@@ -980,7 +1054,7 @@ io.on("connection", (socket) => {
       console.error("Rejoin room error:", error);
       socket.emit("serverError", { message: "Failed to rejoin room" });
     }
-  });
+  }));
 
   // Handle move
   onRoomWrite("makeMove", async (data) => {
@@ -1052,12 +1126,22 @@ io.on("connection", (socket) => {
       if (nextState.status === "checkmate") result = player.color === "w" ? "white" : "black";
       if (["stalemate", "draw-50move", "draw-repetition"].includes(nextState.status)) result = "draw";
 
-      const saved = await saveOnlineGame(roomData.gameId, move, result && { result, status: nextState.status });
+      const now = Date.now();
+      if (await expireClock(player.roomId, now)) return;
+      nextState.clock = updateMatchClock(gameState.clock, now, result ? null : nextState.turn);
+      if (result) nextState.winnerColor = result === "draw" ? null : player.color;
+      const saved = await saveOnlineGame(
+        roomData.gameId,
+        move,
+        result && { result, status: nextState.status },
+        snapshotRoom(nextState),
+      );
       if (!saved) {
         socket.emit("serverError", { message: "Game is over" });
         return;
       }
-      Object.assign(gameState, nextState, { drawOfferFrom: null });
+      Object.assign(gameState, nextState, { drawOfferFrom: null, clockServerNow: Date.now() });
+      scheduleClock(player.roomId);
 
       // Broadcast move to all players in room
       io.to(player.roomId).emit("moveMade", {
@@ -1116,8 +1200,7 @@ io.on("connection", (socket) => {
       }
 
       if (!isPlayableStatus(roomData.status) || roomData.drawOfferFrom !== opponent(player.color)) return;
-      if (!await saveOnlineGame(roomData.gameId, undefined, { result: "draw", status: "draw" })) return;
-      roomData.status = "draw";
+      if (!await finishRoom(player.roomId, "draw", null)) return;
       roomData.drawOfferFrom = null;
 
       io.to(player.roomId).emit("drawAccepted", {
@@ -1142,11 +1225,7 @@ io.on("connection", (socket) => {
     }
 
     const winnerColor = opponent(player.color);
-    if (!await saveOnlineGame(roomData.gameId, undefined, {
-      result: winnerColor === "w" ? "white" : "black",
-      status: "resigned",
-    })) return;
-    roomData.status = "resigned";
+    if (!await finishRoom(player.roomId, "resigned", winnerColor)) return;
 
     io.to(player.roomId).emit("playerResigned", {
       color: player.color,
@@ -1171,23 +1250,18 @@ io.on("connection", (socket) => {
       const opponentUserId = opponentSlot?.userId;
 
       if (opponentUserId && isPlayableStatus(gameState.status)) {
-        const saved = await saveOnlineGame(roomData.gameId, undefined, {
-          result: opponentColor === "w" ? "white" : "black",
-          status: "abandoned",
-        });
-        if (saved) {
-          gameState.status = "abandoned";
-          io.to(player.roomId).emit("playerAbandoned", { winnerColor: opponentColor, gameState });
-        }
+        if (!await finishRoom(player.roomId, "abandoned", opponentColor)) return;
+        io.to(player.roomId).emit("playerAbandoned", { winnerColor: opponentColor, gameState });
+      } else if (isPlayableStatus(gameState.status)) {
+        if (!await updateLiveRoom(gameState.gameId, snapshotRoom(gameState), true)) return;
       }
 
       leavingSlot.id = null;
-      leavingSlot.userId = null;
       leavingSlot.disconnected = false;
-      leavingSlot.name = leavingColor === "w" ? "Player 1" : "Player 2";
+      leavingSlot.reconnectBy = null;
 
       // If both players are gone, save the game as ended
-      if (!gameState.players.w.userId && !gameState.players.b.userId) {
+      if (!gameState.players.w.id && !gameState.players.b.id) {
         try {
           const roomSpectators = spectators.get(player.roomId);
           if (roomSpectators) {
@@ -1220,43 +1294,30 @@ io.on("connection", (socket) => {
 
   const markPlayerDisconnected = (socket) => {
     const player = players.get(socket.id);
-    if (!player) return;
-
-    const roomData = rooms.get(player.roomId);
-    if (!roomData) {
+    if (!player || shuttingDown) return;
+    return queueRoomWrite(player.roomId, async () => {
+      if (players.get(socket.id) !== player) return;
       players.delete(socket.id);
-      return;
-    }
-
-    const playerSlot = roomData.players[player.color];
-    playerSlot.id = null;
-    playerSlot.disconnected = true;
-    playerSlot.userId = player.userId;
-    playerSlot.name = player.playerName;
-
-    players.delete(socket.id);
-
-    io.to(player.roomId).emit("playerDisconnected", {
-      color: player.color,
-      name: player.playerName,
-      reconnectBy: Date.now() + RECONNECTION_GRACE_MS,
-      gameState: roomData,
-    });
-
-    clearReconnectTimer(player.roomId, player.color);
-    const timer = setTimeout(async () => {
-      reconnectionTimers.delete(getReconnectKey(player.roomId, player.color));
-
-      const currentRoom = rooms.get(player.roomId);
-      const currentSlot = currentRoom?.players[player.color];
-      if (!currentRoom || !currentSlot?.disconnected || currentSlot.id) {
+      const room = rooms.get(player.roomId);
+      if (!room || room.players[player.color].id !== socket.id) return;
+      const slot = room.players[player.color];
+      slot.id = null;
+      if (!isPlayableStatus(room.status)) {
+        if (!room.players[opponent(player.color)].id) rooms.delete(player.roomId);
         return;
       }
-
-      await queueRoomWrite(player.roomId, () => awardAbandonmentWin(player.roomId, player.color));
-    }, RECONNECTION_GRACE_MS);
-
-    reconnectionTimers.set(getReconnectKey(player.roomId, player.color), timer);
+      slot.disconnected = true;
+      slot.reconnectBy = Date.now() + RECONNECTION_GRACE_MS;
+      try {
+        await updateLiveRoom(room.gameId, snapshotRoom(room));
+      } finally {
+        scheduleReconnect(player.roomId, player.color);
+        room.clockServerNow = Date.now();
+        io.to(player.roomId).emit("playerDisconnected", {
+          color: player.color, name: slot.name, reconnectBy: slot.reconnectBy, gameState: room,
+        });
+      }
+    });
   };
 
   onRoomWrite("leaveRoom", async () => {
@@ -1278,9 +1339,9 @@ io.on("connection", (socket) => {
   });
 
   // Handle disconnect
-  onSafe("disconnect", () => {
+  onSafe("disconnect", async () => {
     removeFromQueue(socket.id);
-    markPlayerDisconnected(socket);
+    await markPlayerDisconnected(socket);
     cleanupSpectator(socket.id);
     chatRateLimits.delete(socket.id);
     for (const key of socketEventRateLimits.keys()) {
@@ -1426,15 +1487,31 @@ server.on("error", (error) => {
   logger.error("HTTP server error", error);
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  logger.info(`Chess server running on port ${PORT}`);
-  logger.info(`Local network access: http://0.0.0.0:${PORT}`);
+async function startServer() {
+  const status = await checkDatabase();
+  if (status.ok) {
+    for (const room of await loadLiveRooms()) restoreRoom(room);
+    logger.info("Connected to PostgreSQL with Prisma");
+  } else if (isProduction) {
+    fatalConfigError(`PostgreSQL connection unavailable: ${status.message}`);
+  } else {
+    logger.warn("PostgreSQL connection unavailable");
+  }
+  server.listen(PORT, "0.0.0.0", () => logger.info(`Chess server running on port ${PORT}`));
+}
+
+startServer().catch((error) => {
+  logger.error("Could not restore live rooms", error);
+  fatalConfigError("Database startup failed");
 });
 
-
 async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   logger.info(`${signal} received. Closing HTTP server and Prisma connection.`);
-  server.close(async () => {
+  for (const timer of [...clockTimers.values(), ...reconnectionTimers.values()]) clearTimeout(timer);
+  io.close(async () => {
+    await Promise.allSettled(roomWrites.values());
     try { await disconnectPrisma(); } catch (error) { logger.error("Prisma disconnect failed", error); }
     process.exit(0);
   });

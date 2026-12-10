@@ -1,5 +1,5 @@
-import { useState, useEffect, useRef } from "react";
-import { useChessClock, TIME_CONTROLS } from "../hooks/useChessClock";
+import { useState } from "react";
+import { useMatchClock } from "../hooks/useMatchClock";
 import { useCurrentUser } from "../../../hooks/useCurrentUser";
 import { getLegalMoves } from "../utils/moveValidation";
 import Board from "./Board";
@@ -26,7 +26,6 @@ import {
 
 export default function MultiplayerGameScreen({
   onBack,
-  timeControlIdx,
   playerName,
   roomId,
   playerColor,
@@ -54,39 +53,11 @@ export default function MultiplayerGameScreen({
   const [pendingMove, setPendingMove] = useState(null);
   const [resultPopupSeenStatus, setResultPopupSeenStatus] = useState(null);
 
-  const timeControl = TIME_CONTROLS[timeControlIdx];
-  const clock = useChessClock({
-    initialSeconds: timeControl.initial,
-    increment: timeControl.increment,
-    enabled: timeControl.initial !== null,
-  });
+  const clockTimes = useMatchClock(gameState?.clock, gameState?.clockServerNow);
 
   const { user } = useCurrentUser();
   const currentUser = user?.username || "";
   const currentRating = user?.rating;
-
-  const prevTurnRef = useRef(gameState?.turn);
-  const currentTurn = gameState?.turn;
-
-  const { reset: resetClock, switchClock } = clock;
-
-  useEffect(() => {
-    resetClock();
-    prevTurnRef.current = currentTurn;
-    // Reset only when a new room/time control starts.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resetClock, roomId, timeControlIdx]);
-
-  useEffect(() => {
-    if (!currentTurn) return;
-    const previousTurn = prevTurnRef.current;
-
-    if (previousTurn && previousTurn !== currentTurn) {
-      switchClock(previousTurn);
-    }
-
-    prevTurnRef.current = currentTurn;
-  }, [currentTurn, switchClock]);
 
   const handleBackToDashboard = () => {
     if (!["playing", "check"].includes(gameState?.status)) {
@@ -96,7 +67,7 @@ export default function MultiplayerGameScreen({
   };
 
   const handleSquareClick = (row, col) => {
-    if (!gameState || !isMyTurn) return;
+    if (!gameState || !isMyTurn || !isConnected) return;
 
     if (selected) {
       const [selectedRow, selectedCol] = selected;
@@ -205,7 +176,7 @@ export default function MultiplayerGameScreen({
       ? Math.abs(materialAdvantage)
       : 0;
 
-  const finalStatuses = new Set(["checkmate", "draw", "stalemate", "draw-50move", "draw-repetition", "resigned", "abandoned"]);
+  const finalStatuses = new Set(["checkmate", "draw", "stalemate", "draw-50move", "draw-repetition", "resigned", "abandoned", "timeout"]);
   const isFinalStatus = finalStatuses.has(gameState?.status);
   const isDrawResult = DRAW_STATUSES.has(gameState?.status) || gameState?.status === "draw";
   const winnerColor = gameState?.winnerColor || (gameState?.status === "checkmate" ? (gameState?.turn === "w" ? "b" : "w") : null);
@@ -331,8 +302,8 @@ export default function MultiplayerGameScreen({
               player={topPlayer}
               capturedPieces={topCapturedPieces}
               materialBonus={topMaterialBonus}
-              timeLabel={formatClockTime(clock.times?.[topPlayer.color])}
-              isClockActive={gameState?.turn === topPlayer.color}
+              timeLabel={formatClockTime(clockTimes[topPlayer.color])}
+              isClockActive={gameState?.clock?.activeColor === topPlayer.color}
             />
 
             <div className="relative my-1">
@@ -361,8 +332,8 @@ export default function MultiplayerGameScreen({
               player={bottomPlayer}
               capturedPieces={bottomCapturedPieces}
               materialBonus={bottomMaterialBonus}
-              timeLabel={formatClockTime(clock.times?.[bottomPlayer.color])}
-              isClockActive={gameState?.turn === bottomPlayer.color}
+              timeLabel={formatClockTime(clockTimes[bottomPlayer.color])}
+              isClockActive={gameState?.clock?.activeColor === bottomPlayer.color}
             />
           </div>
         </div>

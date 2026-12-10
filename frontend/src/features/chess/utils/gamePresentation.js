@@ -104,6 +104,9 @@ export function getGameOverMessage(status, turn) {
 
 export function getMultiplayerStatusLabel(status, isMyTurn) {
   if (status === "checkmate") return "Checkmate";
+  if (status === "timeout") return "Time expired";
+  if (status === "resigned") return "Resigned";
+  if (status === "abandoned") return "Match abandoned";
   if (status === "draw-50move") return "50-move draw";
   if (status === "draw-repetition") return "Repetition draw";
   if (isDrawStatus(status)) return "Draw";
