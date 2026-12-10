@@ -1,7 +1,7 @@
 import dotenv from "dotenv";
 dotenv.config();
 
-const isProduction = process.env.NODE_ENV === "production";
+export const isProduction = process.env.NODE_ENV === "production" || Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
 const weakJwtSecrets = new Set([
   "your-placeholder-secret-key",
   "your-super-secret-jwt-key-change-this-in-production",

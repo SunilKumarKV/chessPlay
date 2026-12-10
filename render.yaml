@@ -4,12 +4,12 @@ services:
     env: node
     rootDir: .
     plan: free
-    buildCommand: corepack enable && corepack prepare pnpm@10.15.0 --activate && pnpm install --frozen-lockfile && pnpm --filter backend prisma:generate && pnpm --filter backend prisma:migrate && pnpm --filter backend build
-    startCommand: pnpm --filter backend start
+    buildCommand: npm install -g pnpm@10.15.0 && pnpm install --frozen-lockfile && pnpm --filter backend prisma:generate && pnpm --filter backend prisma:migrate && pnpm --filter backend build
+    startCommand: npm --prefix backend start
     healthCheckPath: /healthz
     envVars:
       - key: NODE_VERSION
-        value: 20.20.2
+        value: 26.15.0
       - key: NODE_ENV
         value: production
       - key: DATABASE_URL

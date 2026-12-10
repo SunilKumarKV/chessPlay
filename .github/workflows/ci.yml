@@ -15,81 +15,42 @@ concurrency:
 
 jobs:
   validate:
-    name: Install, audit, generate, typecheck, lint, and build
+    name: Build and test
     runs-on: ubuntu-latest
     timeout-minutes: 25
-
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: chessplay_test
+          POSTGRES_USER: chessplay
+          POSTGRES_PASSWORD: chessplay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U chessplay -d chessplay_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
-      NODE_ENV: test
-      CI: true
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
-      JWT_ACCESS_SECRET: ${{ secrets.JWT_ACCESS_SECRET }}
-      JWT_REFRESH_SECRET: ${{ secrets.JWT_REFRESH_SECRET }}
-      MONGO_URI: ${{ secrets.MONGO_URI }}
-      MONGODB_URI: ${{ secrets.MONGO_URI }}
-      REDIS_URL: ${{ secrets.REDIS_URL }}
-      VITE_API_URL: ${{ secrets.VITE_API_URL }}
-      VITE_BACKEND_URL: ${{ secrets.VITE_API_URL }}
-      VITE_SOCKET_URL: ${{ secrets.VITE_SOCKET_URL }}
-
+      DATABASE_URL: postgresql://chessplay:chessplay@127.0.0.1:5432/chessplay_test
+      VITE_API_URL: http://127.0.0.1:3001
+      VITE_SOCKET_URL: http://127.0.0.1:3001
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-<<<<<<< HEAD
-=======
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
         with:
-          version: 10.15.0
->>>>>>> origin/main
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
+          node-version: '26.x'
           cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Audit dependencies
-        run: pnpm audit --audit-level high
-
-      - name: Generate backend Prisma client
-        run: pnpm --filter backend exec prisma generate --schema=prisma/schema.prisma
-
-      - name: Typecheck backend if script exists
-        shell: bash
-        run: |
-          if node -e "process.exit(require('./backend/package.json').scripts?.typecheck ? 0 : 1)"; then
-            pnpm -C backend typecheck
-          else
-            echo "backend typecheck script not found; skipping"
-          fi
-
-      - name: Lint frontend if script exists
-        shell: bash
-        run: |
-          if node -e "process.exit(require('./frontend/package.json').scripts?.lint ? 0 : 1)"; then
-            pnpm -C frontend lint
-          else
-            echo "frontend lint script not found; skipping"
-          fi
-
-      - name: Lint backend if script exists
-        shell: bash
-        run: |
-          if node -e "process.exit(require('./backend/package.json').scripts?.lint ? 0 : 1)"; then
-            pnpm -C backend lint
-          else
-            echo "backend lint script not found; skipping"
-          fi
-
-      - name: Build backend
-        run: pnpm -C backend build
-
-      - name: Build frontend
-        run: pnpm -C frontend build
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter backend prisma:migrate
+      - run: pnpm lint
+      - run: pnpm build
+      - run: pnpm test:backend
+      - run: pnpm test:frontend
+      - run: pnpm --filter backend test:compiled
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e

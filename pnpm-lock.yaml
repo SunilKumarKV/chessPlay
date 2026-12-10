@@ -82,6 +82,9 @@ importers:
       pg:
         specifier: ^8.20.0
         version: 8.21.0
+      resend:
+        specifier: ^6.12.4
+        version: 6.12.4
       socket.io:
         specifier: ^4.7.4
         version: 4.8.3
@@ -119,9 +122,6 @@ importers:
       prisma:
         specifier: ^7.8.0
         version: 7.8.0(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.6(react@19.2.6))(react@19.2.6)(typescript@6.0.3)
-      resend:
-        specifier: ^6.12.4
-        version: 6.12.4
       supertest:
         specifier: ^7.2.2
         version: 7.2.2

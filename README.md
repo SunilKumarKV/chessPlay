@@ -5,7 +5,7 @@
 [![Build Status](https://img.shields.io/github/actions/workflow/status/SunilKumarKV/chessPlay/ci.yml?branch=main&style=flat-square)](https://github.com/SunilKumarKV/chessPlay/actions)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg?style=flat-square)](LICENSE)
 [![Version](https://img.shields.io/badge/version-1.4.0--beta-orange.svg?style=flat-square)](CHANGELOG.md)
-[![Node Support](https://img.shields.io/badge/node-20.x-green.svg?style=flat-square)](package.json)
+[![Node Support](https://img.shields.io/badge/node-26.x-green.svg?style=flat-square)](package.json)
 [![pnpm Version](https://img.shields.io/badge/pnpm-10.15.0-red.svg?style=flat-square)](package.json)
 [![GitHub Stars](https://img.shields.io/github/stars/SunilKumarKV/chessPlay?style=flat-square)](https://github.com/SunilKumarKV/chessPlay/stargazers)
 [![Issues](https://img.shields.io/github/issues/SunilKumarKV/chessPlay?style=flat-square)](https://github.com/SunilKumarKV/chessPlay/issues)
@@ -83,7 +83,7 @@ Experience ChessPlay live at: **[chessplay](https://getchessplay.vercel.app)**
 ## Installation & Setup
 
 ### Prerequisites
-- Node.js `20.x` or higher
+- Node.js `26.x`
 - pnpm `10.15.0`
 - PostgreSQL database instance
 

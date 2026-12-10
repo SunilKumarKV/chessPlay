@@ -9,9 +9,9 @@
     "server": "pnpm --filter backend dev",
     "build": "pnpm --filter backend build && pnpm --filter frontend build",
     "lint": "pnpm --filter frontend lint",
-    "test": "pnpm test:production && pnpm --filter backend test",
+    "test": "pnpm test:backend && pnpm test:frontend",
     "test:production": "node TEST_PRODUCTION_SMOKE.js && node TEST_STOCKFISH.js",
-    "test:prod-smoke": "playwright test tests/production-smoke.spec.ts",
+    "test:prod-smoke": "playwright test --config playwright.production.config.ts",
     "preview": "pnpm --filter frontend preview",
     "install:all": "pnpm install",
     "start": "pnpm dev:multi",
@@ -20,7 +20,7 @@
     "test:frontend": "pnpm --filter frontend test:run",
     "test:backend": "pnpm --filter backend test",
     "test:e2e": "playwright test",
-    "test:all": "pnpm test:frontend && pnpm test:backend && pnpm test:e2e && pnpm build",
+    "test:all": "pnpm build && pnpm test && pnpm test:e2e",
     "lighthouse": "lighthouse http://localhost:5173 --view"
   },
   "devDependencies": {
@@ -41,7 +41,7 @@
     }
   },
   "engines": {
-    "node": "20.x",
+    "node": "26.x",
     "pnpm": "10.15.0"
   }
 }

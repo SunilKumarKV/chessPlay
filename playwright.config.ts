@@ -1,30 +1,17 @@
 import { defineConfig, devices } from '@playwright/test';
 
-const baseURL = process.env.BASE_URL?.replace(/\/$/, '') || 'https://getchessplay.vercel.app';
+const baseURL = 'http://127.0.0.1:4173';
 
 export default defineConfig({
-  testDir: '.',
-  testMatch: 'tests/production-smoke.spec.ts',
-  timeout: 180_000,
-  expect: { timeout: 45_000 },
-  retries: 0,
-  workers: 1,
-  fullyParallel: false,
-  reporter: [['list'], ['html', { open: 'never', outputFolder: 'test-results/playwright-report' }]],
-  outputDir: 'test-results/playwright',
+  testDir: './tests/e2e',
   use: {
+    ...devices['Desktop Chrome'],
     baseURL,
     trace: 'retain-on-failure',
-    screenshot: 'only-on-failure',
-    video: 'off',
   },
-  projects: [
-    {
-      name: 'chromium-desktop',
-      use: {
-        ...devices['Desktop Chrome'],
-        channel: process.env.PLAYWRIGHT_CHANNEL || 'chrome',
-      },
-    },
-  ],
+  webServer: {
+    command: 'pnpm --filter frontend preview --host 127.0.0.1 --port 4173 --strictPort',
+    url: baseURL,
+    reuseExistingServer: !process.env.CI,
+  },
 });

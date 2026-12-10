@@ -1,6 +1,6 @@
 const express = require('express');
-const { prisma } = require('../src/config/prisma');
-const { countActiveRooms } = require('../src/activeRooms');
+const { prisma } = require('../config/prisma');
+const { countActiveRooms } = require('../activeRooms');
 
 const router = express.Router();
 
